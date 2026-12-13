@@ -9,21 +9,26 @@ import {
   ChevronRight,
   Cpu,
   RotateCcw,
+  Key,
 } from 'lucide-react';
-import type { ChatMessage, ProviderStatus, PermissionPolicy } from '../types';
+import type { ChatMessage, ProviderStatus, PermissionPolicy, SystemStatus } from '../types';
 
 interface AgentViewProps {
   providers: ProviderStatus[];
   policy: PermissionPolicy;
+  primaryKey?: SystemStatus['primaryKey'];
   onWorkspaceMutated: () => void;
   onOpenSettings: () => void;
+  onOpenApiKeys?: () => void;
 }
 
 export function AgentView({
   providers,
   policy,
+  primaryKey,
   onWorkspaceMutated,
   onOpenSettings,
+  onOpenApiKeys,
 }: AgentViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -177,8 +182,20 @@ export function AgentView({
       {/* Sub-header toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-3 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
+          {primaryKey && (
+            <button
+              type="button"
+              onClick={onOpenApiKeys}
+              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+              title="Clique para gerenciar as chaves de API"
+            >
+              <Key className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              <span>API Principal: {primaryKey.keyName}</span>
+              <span className="text-emerald-600/70 dark:text-emerald-400/70 font-normal">({primaryKey.providerLabel})</span>
+            </button>
+          )}
           <span className="font-medium text-slate-900 dark:text-slate-200">
-            Política ativa
+            Política
           </span>
           <span aria-hidden="true">·</span>
           <span>

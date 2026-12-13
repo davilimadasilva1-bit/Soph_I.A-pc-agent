@@ -10,6 +10,7 @@ import { appendAuditLog, loadMcpServers, loadPolicy } from './storage.ts';
 import { getCapabilityDecision, isExtensionProtected, resolveTargetPath } from './policy.ts';
 import { readFileSafe } from './filesystem.ts';
 import { TOOL_METADATA, executeMcpTool, getActiveGeminiDeclarations } from './mcp.ts';
+import { getPrimaryApiKey, loadVault } from './vaultStorage.ts';
 
 const ALLOWED_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
@@ -25,13 +26,43 @@ interface PendingSessionState {
 
 const pendingStore = new Map<string, PendingSessionState>();
 
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY não configurada no servidor. Configure a chave em Settings > Secrets ou no arquivo .env local.'
-    );
+function resolveGeminiApiKey(): string {
+  // 1. Check primary key configured in vault
+  try {
+    const primary = getPrimaryApiKey('gemini');
+    if (primary && primary.encryptedKey && !primary.encryptedKey.startsWith('AIzaSyDemoKey')) {
+      return primary.encryptedKey;
+    }
+  } catch {
+    // continue
   }
+
+  // 2. Check process.env.GEMINI_API_KEY
+  const envKey = process.env.GEMINI_API_KEY;
+  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
+    return envKey;
+  }
+
+  // 3. Fallback to any non-demo gemini key in vault
+  try {
+    const list = loadVault();
+    const anyGemini = list.find(
+      (k) => k.provider === 'gemini' && k.encryptedKey && !k.encryptedKey.startsWith('AIzaSyDemoKey')
+    );
+    if (anyGemini) {
+      return anyGemini.encryptedKey;
+    }
+  } catch {
+    // continue
+  }
+
+  throw new Error(
+    'GEMINI_API_KEY não configurada. Defina sua chave como Principal em "Chaves de API" no menu lateral ou configure a GEMINI_API_KEY.'
+  );
+}
+
+function createGeminiClient(): GoogleGenAI {
+  const apiKey = resolveGeminiApiKey();
   return new GoogleGenAI({
     apiKey,
     httpOptions: {

@@ -191,8 +191,10 @@ export default function App() {
             <AgentView
               providers={status.providers}
               policy={status.policy}
+              primaryKey={status.primaryKey}
               onWorkspaceMutated={loadStatus}
               onOpenSettings={() => setActiveTab('settings')}
+              onOpenApiKeys={() => setActiveTab('apikeys')}
             />
           )}
           {activeTab === 'files' && status && (

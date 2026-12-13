@@ -17,7 +17,13 @@ import {
   saveMcpServers,
   savePolicy,
 } from './server/storage.ts';
-import { loadVault, saveVault, type ApiKeyEntry } from './server/vaultStorage.ts';
+import {
+  loadVault,
+  saveVault,
+  getPrimaryApiKey,
+  setPrimaryApiKey,
+  type ApiKeyEntry,
+} from './server/vaultStorage.ts';
 import {
   countAllFiles,
   deleteFileSafe,
@@ -37,18 +43,29 @@ const app = express();
 app.use(express.json({ limit: '5mb' }));
 
 function getProvidersStatus(): ProviderStatus[] {
-  const hasGemini = Boolean(
+  const primary = getPrimaryApiKey();
+  const hasEnvGemini = Boolean(
     process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
   );
+  const primaryIsGemini = primary?.provider === 'gemini';
+  const hasGemini =
+    hasEnvGemini ||
+    Boolean(primaryIsGemini && primary?.encryptedKey && !primary.encryptedKey.startsWith('AIzaSyDemoKey'));
+
+  const geminiNote =
+    primaryIsGemini && primary
+      ? `Principal ativa: ${primary.keyName} (${primary.providerLabel || 'Google Gemini'})`
+      : hasEnvGemini
+        ? 'Ativo via variável de ambiente GEMINI_API_KEY'
+        : 'Aguardando chave em Chaves de API ou GEMINI_API_KEY';
+
   return [
     {
       id: 'gemini-4-hydrogen',
       label: 'Gemini 4 Hydrogen',
       model: 'gemini-4-hydrogen',
       configured: hasGemini,
-      note: hasGemini
-        ? 'Ativo via variável de servidor'
-        : 'Aguardando GEMINI_API_KEY no servidor',
+      note: geminiNote,
     },
     {
       id: 'gemini-3.5-flash-lite',
@@ -61,19 +78,25 @@ function getProvidersStatus(): ProviderStatus[] {
       id: 'openai-env',
       label: 'OpenAI (PC Runtime)',
       model: 'gpt-4.1',
-      configured: Boolean(process.env.OPENAI_API_KEY),
-      note: process.env.OPENAI_API_KEY
-        ? 'Detectado via OPENAI_API_KEY'
-        : 'Opcional via .env no executável PC',
+      configured: Boolean(process.env.OPENAI_API_KEY || primary?.provider === 'openai'),
+      note:
+        primary?.provider === 'openai'
+          ? `Principal: ${primary.keyName} (${primary.providerLabel || 'OpenAI'})`
+          : process.env.OPENAI_API_KEY
+            ? 'Detectado via OPENAI_API_KEY'
+            : 'Opcional via cofre ou .env no executável PC',
     },
     {
       id: 'anthropic-env',
       label: 'Claude (PC Runtime)',
       model: 'claude-sonnet',
-      configured: Boolean(process.env.ANTHROPIC_API_KEY),
-      note: process.env.ANTHROPIC_API_KEY
-        ? 'Detectado via ANTHROPIC_API_KEY'
-        : 'Opcional via .env no executável PC',
+      configured: Boolean(process.env.ANTHROPIC_API_KEY || primary?.provider === 'anthropic'),
+      note:
+        primary?.provider === 'anthropic'
+          ? `Principal: ${primary.keyName} (${primary.providerLabel || 'Anthropic Claude'})`
+          : process.env.ANTHROPIC_API_KEY
+            ? 'Detectado via ANTHROPIC_API_KEY'
+            : 'Opcional via cofre ou .env no executável PC',
     },
   ];
 }
@@ -86,6 +109,8 @@ app.get('/api/status', (_req: Request, res: Response) => {
   const audit = loadAuditLogs();
   const trash = loadTrashItems();
 
+  const primary = getPrimaryApiKey();
+
   res.json({
     appName: 'soph_I.A',
     platform: `${os.platform()} (${os.arch()})`,
@@ -93,6 +118,15 @@ app.get('/api/status', (_req: Request, res: Response) => {
     workspaceRoot: root,
     providers: getProvidersStatus(),
     policy,
+    primaryKey: primary
+      ? {
+          id: primary.id,
+          keyName: primary.keyName,
+          provider: primary.provider,
+          providerLabel: primary.providerLabel || primary.provider,
+          modelName: primary.modelName,
+        }
+      : null,
     stats: {
       totalFiles: fs.existsSync(root) ? countAllFiles(root, policy) : 0,
       trashCount: trash.length,
@@ -239,6 +273,28 @@ app.post('/api/vault/save', (req: Request, res: Response) => {
     res.json({ ok: true });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar cofre.' });
+  }
+});
+
+app.post('/api/vault/set-primary', (req: Request, res: Response) => {
+  try {
+    const { id, masterPasscode } = req.body as { id?: string; masterPasscode?: string };
+    if (!id) {
+      res.status(400).json({ error: 'Informe o ID da chave.' });
+      return;
+    }
+    const updated = setPrimaryApiKey(id, masterPasscode);
+    const chosen = updated.find((k) => k.id === id);
+    appendAuditLog({
+      actor: 'user',
+      action: 'set_primary_api_key',
+      target: chosen ? `${chosen.keyName} (${chosen.providerLabel || chosen.provider})` : id,
+      status: 'allowed',
+      detail: `Chave definida como API principal da soph_I.A`,
+    });
+    res.json({ ok: true, entries: updated, primaryKey: chosen });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao definir chave principal.' });
   }
 });
 

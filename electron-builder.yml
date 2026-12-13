@@ -9,7 +9,9 @@ files:
   - dist-server/**/*
   - electron/**/*
   - package.json
-  - node_modules/**/*
+  - "!node_modules/**/*"
+npmRebuild: false
+compression: normal
 asar: false
 win:
   target:
@@ -23,7 +25,8 @@ win:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
+  createDesktopShortcut: always
   createStartMenuShortcut: true
+  shortcutName: "soph_I.A"
 portable:
   artifactName: soph_I.A-Portable-${version}-${arch}.exe

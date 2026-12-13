@@ -73,7 +73,8 @@ function loadLocalEnvFile(appDir) {
 async function startBackendServer() {
   const isPackaged = app.isPackaged;
   const appRoot = isPackaged ? app.getAppPath() : path.resolve(__dirname, '..');
-  const bundledServer = path.join(appRoot, 'dist-server', 'server.mjs');
+  const bundledServerCjs = path.join(appRoot, 'dist-server', 'server.cjs');
+  const bundledServerMjs = path.join(appRoot, 'dist-server', 'server.mjs');
   const devServer = path.join(appRoot, 'server.ts');
 
   serverPort = await findFreePort(34890);
@@ -84,12 +85,17 @@ async function startBackendServer() {
     fs.mkdirSync(userDataDir, { recursive: true });
   }
 
-  const entry = fs.existsSync(bundledServer) ? bundledServer : devServer;
+  const hasBundled = fs.existsSync(bundledServerCjs) || fs.existsSync(bundledServerMjs);
+  const entry = fs.existsSync(bundledServerCjs)
+    ? bundledServerCjs
+    : fs.existsSync(bundledServerMjs)
+      ? bundledServerMjs
+      : devServer;
   const env = {
     ...process.env,
     ...extraEnv,
     ELECTRON_RUN_AS_NODE: '1',
-    NODE_ENV: isPackaged || fs.existsSync(bundledServer) ? 'production' : 'development',
+    NODE_ENV: isPackaged || hasBundled ? 'production' : 'development',
     PORT: String(serverPort),
     KERNO_DIST_DIR: path.join(appRoot, 'dist'),
     KERNO_CONFIG_DIR: isPackaged ? path.join(userDataDir, '.kerno-config') : path.join(appRoot, '.kerno-config'),

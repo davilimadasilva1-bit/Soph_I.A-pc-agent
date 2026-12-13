@@ -133,6 +133,13 @@ export interface SystemStatus {
   workspaceRoot: string;
   providers: ProviderStatus[];
   policy: PermissionPolicy;
+  primaryKey?: {
+    id: string;
+    keyName: string;
+    provider: string;
+    providerLabel: string;
+    modelName: string;
+  } | null;
   stats: {
     totalFiles: number;
     trashCount: number;
