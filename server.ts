@@ -1,0 +1,381 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import express, { type Request, type Response } from 'express';
+import type { McpServerConfig, PermissionPolicy, ProviderStatus } from './src/types.ts';
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  appendAuditLog,
+  clearAuditLogs,
+  ensureInitialized,
+  loadAuditLogs,
+  loadMcpServers,
+  loadPolicy,
+  loadTrashItems,
+  saveMcpServers,
+  savePolicy,
+} from './server/storage.ts';
+import { loadVault, saveVault, type ApiKeyEntry } from './server/vaultStorage.ts';
+import {
+  countAllFiles,
+  deleteFileSafe,
+  listDirectory,
+  readFileSafe,
+  restoreTrashItem,
+  searchFilesSafe,
+  writeFileSafe,
+} from './server/filesystem.ts';
+import { executeCliCommandSafe } from './server/cli.ts';
+import { resolvePendingApproval, runAgentChat } from './server/agent.ts';
+import { getCapabilityDecision } from './server/policy.ts';
+
+ensureInitialized();
+
+const app = express();
+app.use(express.json({ limit: '5mb' }));
+
+function getProvidersStatus(): ProviderStatus[] {
+  const hasGemini = Boolean(
+    process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+  );
+  return [
+    {
+      id: 'gemini-4-hydrogen',
+      label: 'Gemini 4 Hydrogen',
+      model: 'gemini-4-hydrogen',
+      configured: hasGemini,
+      note: hasGemini
+        ? 'Ativo via variável de servidor'
+        : 'Aguardando GEMINI_API_KEY no servidor',
+    },
+    {
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite',
+      model: 'gemini-3.5-flash-lite',
+      configured: hasGemini,
+      note: 'Modo de baixa latência',
+    },
+    {
+      id: 'openai-env',
+      label: 'OpenAI (PC Runtime)',
+      model: 'gpt-4.1',
+      configured: Boolean(process.env.OPENAI_API_KEY),
+      note: process.env.OPENAI_API_KEY
+        ? 'Detectado via OPENAI_API_KEY'
+        : 'Opcional via .env no executável PC',
+    },
+    {
+      id: 'anthropic-env',
+      label: 'Claude (PC Runtime)',
+      model: 'claude-sonnet',
+      configured: Boolean(process.env.ANTHROPIC_API_KEY),
+      note: process.env.ANTHROPIC_API_KEY
+        ? 'Detectado via ANTHROPIC_API_KEY'
+        : 'Opcional via .env no executável PC',
+    },
+  ];
+}
+
+// System & Status
+app.get('/api/status', (_req: Request, res: Response) => {
+  const policy = loadPolicy();
+  const root = policy.allowedRoots[0] || DEFAULT_WORKSPACE_ROOT;
+  const mcpServers = loadMcpServers();
+  const audit = loadAuditLogs();
+  const trash = loadTrashItems();
+
+  res.json({
+    appName: 'soph_I.A',
+    platform: `${os.platform()} (${os.arch()})`,
+    hostname: os.hostname(),
+    workspaceRoot: root,
+    providers: getProvidersStatus(),
+    policy,
+    stats: {
+      totalFiles: fs.existsSync(root) ? countAllFiles(root, policy) : 0,
+      trashCount: trash.length,
+      activeMcpServers: mcpServers.filter((s: McpServerConfig) => s.enabled).length,
+      auditEvents: audit.length,
+    },
+  });
+});
+
+// Filesystem APIs
+app.get('/api/files', (req: Request, res: Response) => {
+  try {
+    const dir = typeof req.query.path === 'string' ? req.query.path : '.';
+    res.json(listDirectory(dir));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao listar pasta.' });
+  }
+});
+
+app.get('/api/files/read', (req: Request, res: Response) => {
+  try {
+    const target = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!target) {
+      res.status(400).json({ error: 'Parâmetro path é obrigatório.' });
+      return;
+    }
+    res.json(readFileSafe(target));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao ler arquivo.' });
+  }
+});
+
+app.post('/api/files/write', (req: Request, res: Response) => {
+  try {
+    const { path: target, content } = req.body as { path?: string; content?: string };
+    if (!target || typeof content !== 'string') {
+      res.status(400).json({ error: 'Informe path e content.' });
+      return;
+    }
+    if (getCapabilityDecision('createOrEditFile') === 'deny') {
+      res.status(403).json({ error: 'Edição de arquivos bloqueada nas Configurações.' });
+      return;
+    }
+    res.json(writeFileSafe(target, content, 'user'));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar arquivo.' });
+  }
+});
+
+app.post('/api/files/delete', (req: Request, res: Response) => {
+  try {
+    const { path: target } = req.body as { path?: string };
+    if (!target) {
+      res.status(400).json({ error: 'Informe o caminho do arquivo.' });
+      return;
+    }
+    if (getCapabilityDecision('deleteFile') === 'deny') {
+      res.status(403).json({ error: 'Exclusão de arquivos bloqueada nas Configurações.' });
+      return;
+    }
+    res.json(deleteFileSafe(target, 'user'));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao apagar arquivo.' });
+  }
+});
+
+app.get('/api/files/search', (req: Request, res: Response) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const mode = req.query.mode === 'content' ? 'content' : 'name';
+    const baseDir = typeof req.query.baseDir === 'string' ? req.query.baseDir : undefined;
+    res.json({ matches: searchFilesSafe(q, mode, baseDir) });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro na busca.' });
+  }
+});
+
+// Trash Recovery APIs
+app.get('/api/trash', (_req: Request, res: Response) => {
+  res.json({ items: loadTrashItems() });
+});
+
+app.post('/api/trash/restore', (req: Request, res: Response) => {
+  try {
+    const { id } = req.body as { id?: string };
+    if (!id) {
+      res.status(400).json({ error: 'ID do item na lixeira é obrigatório.' });
+      return;
+    }
+    res.json({ restored: restoreTrashItem(id, 'user') });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao restaurar item.' });
+  }
+});
+
+// CLI API
+app.post('/api/cli/run', async (req: Request, res: Response) => {
+  try {
+    const { command, cwd } = req.body as { command?: string; cwd?: string };
+    if (!command) {
+      res.status(400).json({ error: 'Informe um comando.' });
+      return;
+    }
+    if (getCapabilityDecision('runCli') === 'deny') {
+      res.status(403).json({ error: 'Terminal CLI bloqueado nas Configurações.' });
+      return;
+    }
+    const result = await executeCliCommandSafe(command, cwd, 'user');
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao executar comando.' });
+  }
+});
+
+// API Keys Vault Management APIs
+app.post('/api/vault', (req: Request, res: Response) => {
+  try {
+    const { masterPasscode } = req.body as { masterPasscode?: string };
+    const entries = loadVault(masterPasscode);
+    res.json({ entries });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao carregar cofre.' });
+  }
+});
+
+app.post('/api/vault/save', (req: Request, res: Response) => {
+  try {
+    const { entries, masterPasscode } = req.body as {
+      entries?: ApiKeyEntry[];
+      masterPasscode?: string;
+    };
+    if (!Array.isArray(entries)) {
+      res.status(400).json({ error: 'Lista de chaves inválida.' });
+      return;
+    }
+    saveVault(entries, masterPasscode);
+    appendAuditLog({
+      actor: 'user',
+      action: 'update_api_vault',
+      target: 'Cofre de Chaves Criptografado',
+      status: 'allowed',
+      detail: `${entries.length} chave(s) gerenciada(s) no cofre`,
+    });
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar cofre.' });
+  }
+});
+
+// MCP Registry APIs
+app.get('/api/mcp', (_req: Request, res: Response) => {
+  res.json({ servers: loadMcpServers() });
+});
+
+app.post('/api/mcp', (req: Request, res: Response) => {
+  const { name, description, transport, commandOrUrl } = req.body as Partial<McpServerConfig>;
+  if (!name || !commandOrUrl) {
+    res.status(400).json({ error: 'Nome e comando/URL do servidor MCP são obrigatórios.' });
+    return;
+  }
+  const servers = loadMcpServers();
+  const created: McpServerConfig = {
+    id: `custom-${crypto.randomUUID().slice(0, 8)}`,
+    name: String(name).trim(),
+    description: String(description || 'Servidor MCP externo configurado pelo usuário.').trim(),
+    transport: transport === 'http' ? 'http' : 'stdio',
+    commandOrUrl: String(commandOrUrl).trim(),
+    enabled: true,
+    builtin: false,
+    tools: [],
+  };
+  const updated = saveMcpServers([...servers, created]);
+  appendAuditLog({
+    actor: 'user',
+    action: 'add_mcp_server',
+    target: created.name,
+    status: 'allowed',
+    detail: `${created.transport}: ${created.commandOrUrl}`,
+  });
+  res.json({ servers: updated });
+});
+
+app.patch('/api/mcp/:id', (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { enabled } = req.body as { enabled?: boolean };
+  const servers = loadMcpServers();
+  const updated = servers.map((s: McpServerConfig) =>
+    s.id === id ? { ...s, enabled: Boolean(enabled) } : s
+  );
+  saveMcpServers(updated);
+  res.json({ servers: updated });
+});
+
+app.delete('/api/mcp/:id', (req: Request, res: Response) => {
+  const { id } = req.params;
+  const servers = loadMcpServers();
+  const target = servers.find((s: McpServerConfig) => s.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Servidor MCP não encontrado.' });
+    return;
+  }
+  if (target.builtin) {
+    res.status(400).json({ error: 'Servidores nativos podem ser desativados, mas não removidos.' });
+    return;
+  }
+  const updated = saveMcpServers(servers.filter((s: McpServerConfig) => s.id !== id));
+  res.json({ servers: updated });
+});
+
+// Audit Log APIs
+app.get('/api/audit', (_req: Request, res: Response) => {
+  res.json({ entries: loadAuditLogs() });
+});
+
+app.delete('/api/audit', (_req: Request, res: Response) => {
+  clearAuditLogs();
+  res.json({ entries: [] });
+});
+
+// Gemini Agent APIs
+app.post('/api/agent/chat', async (req: Request, res: Response) => {
+  try {
+    const { history, model } = req.body as {
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      model?: string;
+    };
+    if (!Array.isArray(history) || history.length === 0) {
+      res.status(400).json({ error: 'Histórico de mensagens inválido.' });
+      return;
+    }
+    const output = await runAgentChat(history, model);
+    res.json(output);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Erro ao processar agente Gemini.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post('/api/agent/approve', async (req: Request, res: Response) => {
+  try {
+    const { actionId, decision } = req.body as {
+      actionId?: string;
+      decision?: 'approve' | 'deny';
+    };
+    if (!actionId || (decision !== 'approve' && decision !== 'deny')) {
+      res.status(400).json({ error: 'Informe actionId e decision (approve ou deny).' });
+      return;
+    }
+    const output = await resolvePendingApproval(actionId, decision);
+    res.json(output);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Erro ao processar aprovação.';
+    res.status(500).json({ error: message });
+  }
+});
+
+async function startServer(): Promise<void> {
+  const port = Number(process.env.PORT) || 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = process.env.KERNO_DIST_DIR
+      ? path.resolve(process.env.KERNO_DIST_DIR)
+      : path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`soph_I.A server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

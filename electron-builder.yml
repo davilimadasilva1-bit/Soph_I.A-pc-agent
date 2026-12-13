@@ -1,0 +1,29 @@
+appId: com.sophia.pcagent
+productName: soph_I.A
+copyright: Copyright © 2026 soph_I.A
+directories:
+  output: dist-electron
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - package.json
+  - node_modules/**/*
+asar: false
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: soph_I.A-${version}-${arch}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+portable:
+  artifactName: soph_I.A-Portable-${version}-${arch}.exe

@@ -1,0 +1,441 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import type { FileEntry, PermissionPolicy, SearchMatch, TrashItem } from '../src/types.ts';
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  TRASH_DIR,
+  appendAuditLog,
+  loadPolicy,
+  loadTrashItems,
+  saveTrashItems,
+} from './storage.ts';
+import { isExtensionProtected, resolveTargetPath } from './policy.ts';
+
+function toRelative(fullPath: string, root: string): string {
+  const rel = path.relative(root, fullPath);
+  return rel === '' ? '.' : rel.split(path.sep).join('/');
+}
+
+export function countAllFiles(rootDir: string, policy: PermissionPolicy): number {
+  let count = 0;
+  function walk(dir: string, depth: number) {
+    if (depth > 8) return;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const full = path.join(dir, item.name);
+      const check = resolveTargetPath(full, policy);
+      if (!check.ok) continue;
+      if (item.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (item.isFile()) {
+        count += 1;
+      }
+    }
+  }
+  walk(rootDir, 0);
+  return count;
+}
+
+export function listDirectory(dirPath: string): {
+  currentPath: string;
+  rootPath: string;
+  entries: FileEntry[];
+} {
+  const policy = loadPolicy();
+  const check = resolveTargetPath(dirPath, policy);
+  if (!check.ok) {
+    throw new Error(check.reason || 'Acesso negado ao diretório.');
+  }
+
+  if (!fs.existsSync(check.resolvedPath)) {
+    throw new Error(`Diretório não encontrado: ${check.resolvedPath}`);
+  }
+
+  const stat = fs.statSync(check.resolvedPath);
+  if (!stat.isDirectory()) {
+    throw new Error(`O caminho informado não é uma pasta: ${check.resolvedPath}`);
+  }
+
+  const dirents = fs.readdirSync(check.resolvedPath, { withFileTypes: true });
+  const entries: FileEntry[] = [];
+
+  for (const dirent of dirents) {
+    const full = path.join(check.resolvedPath, dirent.name);
+    const itemCheck = resolveTargetPath(full, policy);
+    if (!itemCheck.ok) continue;
+
+    try {
+      const itemStat = fs.statSync(full);
+      const isDir = dirent.isDirectory();
+      entries.push({
+        name: dirent.name,
+        path: full,
+        relativePath: toRelative(full, check.matchedRoot),
+        type: isDir ? 'directory' : 'file',
+        size: isDir ? 0 : itemStat.size,
+        modifiedAt: itemStat.mtime.toISOString(),
+        extension: isDir ? '' : path.extname(dirent.name).toLowerCase(),
+        isProtected: !isDir && isExtensionProtected(full, policy),
+      });
+    } catch {
+      // Skip unreadable entries
+    }
+  }
+
+  entries.sort((a, b) => {
+    if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  return {
+    currentPath: check.resolvedPath,
+    rootPath: check.matchedRoot,
+    entries,
+  };
+}
+
+export function readFileSafe(filePath: string): {
+  path: string;
+  relativePath: string;
+  size: number;
+  content: string;
+  isProtected: boolean;
+} {
+  const policy = loadPolicy();
+  const check = resolveTargetPath(filePath, policy);
+  if (!check.ok) {
+    throw new Error(check.reason || 'Acesso negado ao arquivo.');
+  }
+
+  if (!fs.existsSync(check.resolvedPath)) {
+    throw new Error(`Arquivo não encontrado: ${check.resolvedPath}`);
+  }
+
+  const stat = fs.statSync(check.resolvedPath);
+  if (!stat.isFile()) {
+    throw new Error('O caminho selecionado é um diretório, não um arquivo.');
+  }
+
+  const maxBytes = policy.limits.maxFileSizeKb * 1024;
+  if (stat.size > maxBytes) {
+    throw new Error(
+      `Arquivo excede o limite de leitura (${policy.limits.maxFileSizeKb} KB). Ajuste nas Configurações.`
+    );
+  }
+
+  const content = fs.readFileSync(check.resolvedPath, 'utf-8');
+  return {
+    path: check.resolvedPath,
+    relativePath: toRelative(check.resolvedPath, check.matchedRoot),
+    size: stat.size,
+    content,
+    isProtected: isExtensionProtected(check.resolvedPath, policy),
+  };
+}
+
+export function writeFileSafe(
+  filePath: string,
+  content: string,
+  actor: 'user' | 'agent'
+): { path: string; relativePath: string; bytesWritten: number; created: boolean } {
+  const policy = loadPolicy();
+  const check = resolveTargetPath(filePath, policy);
+  if (!check.ok) {
+    appendAuditLog({
+      actor,
+      action: 'write_file',
+      target: filePath,
+      status: 'denied',
+      detail: check.reason || 'Caminho não autorizado.',
+    });
+    throw new Error(check.reason || 'Caminho não autorizado.');
+  }
+
+  if (isExtensionProtected(check.resolvedPath, policy)) {
+    const reason = `Extensão protegida nas Configurações (${path.extname(check.resolvedPath) || path.basename(check.resolvedPath)}).`;
+    appendAuditLog({
+      actor,
+      action: 'write_file',
+      target: check.resolvedPath,
+      status: 'denied',
+      detail: reason,
+    });
+    throw new Error(reason);
+  }
+
+  const byteLen = Buffer.byteLength(content, 'utf-8');
+  const maxBytes = policy.limits.maxFileSizeKb * 1024;
+  if (byteLen > maxBytes) {
+    throw new Error(`Conteúdo excede o limite configurado (${policy.limits.maxFileSizeKb} KB).`);
+  }
+
+  const existed = fs.existsSync(check.resolvedPath);
+  fs.mkdirSync(path.dirname(check.resolvedPath), { recursive: true });
+  fs.writeFileSync(check.resolvedPath, content, 'utf-8');
+
+  appendAuditLog({
+    actor,
+    action: existed ? 'edit_file' : 'create_file',
+    target: check.resolvedPath,
+    status: 'allowed',
+    detail: `${existed ? 'Editado' : 'Criado'} (${byteLen} bytes)`,
+  });
+
+  return {
+    path: check.resolvedPath,
+    relativePath: toRelative(check.resolvedPath, check.matchedRoot),
+    bytesWritten: byteLen,
+    created: !existed,
+  };
+}
+
+export function editFileReplaceSafe(
+  filePath: string,
+  oldText: string,
+  newText: string,
+  actor: 'user' | 'agent'
+): { path: string; relativePath: string; replacements: number } {
+  const current = readFileSafe(filePath);
+  if (!oldText) {
+    throw new Error('O texto original para substituição não pode ser vazio.');
+  }
+  if (!current.content.includes(oldText)) {
+    throw new Error(`Trecho não encontrado em ${current.relativePath}.`);
+  }
+  const updated = current.content.replace(oldText, newText);
+  writeFileSafe(current.path, updated, actor);
+  return {
+    path: current.path,
+    relativePath: current.relativePath,
+    replacements: 1,
+  };
+}
+
+export function deleteFileSafe(
+  filePath: string,
+  actor: 'user' | 'agent'
+): { path: string; movedToTrash: boolean; trashId?: string } {
+  const policy = loadPolicy();
+  const check = resolveTargetPath(filePath, policy);
+  if (!check.ok) {
+    appendAuditLog({
+      actor,
+      action: 'delete_file',
+      target: filePath,
+      status: 'denied',
+      detail: check.reason || 'Caminho não autorizado.',
+    });
+    throw new Error(check.reason || 'Caminho não autorizado.');
+  }
+
+  if (isExtensionProtected(check.resolvedPath, policy)) {
+    const reason = 'Arquivo protegido por extensão nas Configurações não pode ser apagado.';
+    appendAuditLog({
+      actor,
+      action: 'delete_file',
+      target: check.resolvedPath,
+      status: 'denied',
+      detail: reason,
+    });
+    throw new Error(reason);
+  }
+
+  if (!fs.existsSync(check.resolvedPath)) {
+    throw new Error(`Arquivo não encontrado: ${check.resolvedPath}`);
+  }
+
+  const stat = fs.statSync(check.resolvedPath);
+  if (stat.isDirectory()) {
+    const children = fs.readdirSync(check.resolvedPath);
+    if (children.length > 0) {
+      throw new Error('Por segurança, pastas não vazias não podem ser apagadas em um único passo.');
+    }
+    fs.rmdirSync(check.resolvedPath);
+    appendAuditLog({
+      actor,
+      action: 'delete_directory',
+      target: check.resolvedPath,
+      status: 'allowed',
+      detail: 'Pasta vazia removida',
+    });
+    return { path: check.resolvedPath, movedToTrash: false };
+  }
+
+  if (policy.limits.softDeleteToTrash) {
+    const id = crypto.randomUUID();
+    const trashTarget = path.join(TRASH_DIR, `${id}__${path.basename(check.resolvedPath)}`);
+    fs.mkdirSync(TRASH_DIR, { recursive: true });
+    fs.copyFileSync(check.resolvedPath, trashTarget);
+    fs.unlinkSync(check.resolvedPath);
+
+    const trashList = loadTrashItems();
+    const item: TrashItem = {
+      id,
+      originalPath: check.resolvedPath,
+      originalName: path.basename(check.resolvedPath),
+      deletedAt: new Date().toISOString(),
+      size: stat.size,
+      deletedBy: actor,
+    };
+    saveTrashItems([item, ...trashList]);
+
+    appendAuditLog({
+      actor,
+      action: 'soft_delete_file',
+      target: check.resolvedPath,
+      status: 'allowed',
+      detail: `Movido para lixeira segura (ID: ${id.slice(0, 8)})`,
+    });
+
+    return { path: check.resolvedPath, movedToTrash: true, trashId: id };
+  }
+
+  fs.unlinkSync(check.resolvedPath);
+  appendAuditLog({
+    actor,
+    action: 'hard_delete_file',
+    target: check.resolvedPath,
+    status: 'allowed',
+    detail: 'Removido permanentemente do disco',
+  });
+  return { path: check.resolvedPath, movedToTrash: false };
+}
+
+export function restoreTrashItem(trashId: string, actor: 'user' | 'agent'): TrashItem {
+  const policy = loadPolicy();
+  const items = loadTrashItems();
+  const idx = items.findIndex((item) => item.id === trashId);
+  if (idx === -1) {
+    throw new Error('Item não encontrado na lixeira.');
+  }
+
+  const item = items[idx];
+  const check = resolveTargetPath(item.originalPath, policy);
+  if (!check.ok) {
+    throw new Error(check.reason || 'Caminho de restauração não autorizado pela política atual.');
+  }
+
+  const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
+  if (!fs.existsSync(storedPath)) {
+    throw new Error('Arquivo físico da lixeira não encontrado.');
+  }
+
+  fs.mkdirSync(path.dirname(check.resolvedPath), { recursive: true });
+  fs.copyFileSync(storedPath, check.resolvedPath);
+  fs.unlinkSync(storedPath);
+
+  const next = items.filter((t) => t.id !== trashId);
+  saveTrashItems(next);
+
+  appendAuditLog({
+    actor,
+    action: 'restore_file',
+    target: check.resolvedPath,
+    status: 'allowed',
+    detail: 'Restaurado da lixeira segura',
+  });
+
+  return item;
+}
+
+export function searchFilesSafe(
+  query: string,
+  mode: 'name' | 'content',
+  baseDir?: string
+): SearchMatch[] {
+  const policy = loadPolicy();
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return [];
+
+  const rootsToScan = baseDir
+    ? [resolveTargetPath(baseDir, policy)]
+    : policy.allowedRoots.map((r) => resolveTargetPath(r, policy));
+
+  const results: SearchMatch[] = [];
+  const maxResults = 60;
+
+  function scanDir(dir: string, root: string, depth: number) {
+    if (depth > 8 || results.length >= maxResults) return;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const dirent of dirents) {
+      if (results.length >= maxResults) break;
+      const full = path.join(dir, dirent.name);
+      const check = resolveTargetPath(full, policy);
+      if (!check.ok) continue;
+
+      if (dirent.isDirectory()) {
+        if (mode === 'name' && dirent.name.toLowerCase().includes(q)) {
+          results.push({
+            name: dirent.name,
+            path: full,
+            relativePath: toRelative(full, root),
+            type: 'directory',
+            size: 0,
+          });
+        }
+        scanDir(full, root, depth + 1);
+      } else if (dirent.isFile()) {
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          continue;
+        }
+
+        if (mode === 'name') {
+          if (dirent.name.toLowerCase().includes(q)) {
+            results.push({
+              name: dirent.name,
+              path: full,
+              relativePath: toRelative(full, root),
+              type: 'file',
+              size,
+            });
+          }
+        } else {
+          if (size > policy.limits.maxFileSizeKb * 1024) continue;
+          try {
+            const text = fs.readFileSync(full, 'utf-8');
+            const lines = text.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i += 1) {
+              if (lines[i].toLowerCase().includes(q)) {
+                results.push({
+                  name: dirent.name,
+                  path: full,
+                  relativePath: toRelative(full, root),
+                  type: 'file',
+                  size,
+                  lineNumber: i + 1,
+                  snippet: lines[i].trim().slice(0, 160),
+                });
+                break;
+              }
+            }
+          } catch {
+            // Skip binary/unreadable files
+          }
+        }
+      }
+    }
+  }
+
+  for (const r of rootsToScan) {
+    if (r.ok && fs.existsSync(r.resolvedPath)) {
+      scanDir(r.resolvedPath, r.matchedRoot || DEFAULT_WORKSPACE_ROOT, 0);
+    }
+  }
+
+  return results;
+}

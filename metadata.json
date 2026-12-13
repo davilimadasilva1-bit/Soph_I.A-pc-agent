@@ -1,0 +1,6 @@
+{
+  "name": "soph_I.A",
+  "description": "Assistente desktop com IA, MCP e CLI para encontrar, editar e gerenciar arquivos do PC com controle de permissões e compilação Windows .exe.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
