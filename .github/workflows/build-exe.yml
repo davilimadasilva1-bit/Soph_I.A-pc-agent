@@ -37,7 +37,7 @@ jobs:
           npm run build:server
 
       - name: Package Windows .exe (Installer + Portable)
-        run: npx electron-builder --win --x64
+        run: npx electron-builder --win --x64 --publish never
 
       - name: Upload Windows .exe artifacts
         uses: actions/upload-artifact@v4
