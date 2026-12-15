@@ -2,73 +2,152 @@ import fs from 'fs';
 import path from 'path';
 import { CONFIG_DIR } from './storage.ts';
 import { encryptApiKey, decryptApiKey } from './cryptoVault.ts';
+import {
+  VAULT_PROVIDER_PRESETS,
+  type ApiFormat,
+  type ApiKeyEntry,
+  type VaultProviderId,
+} from '../src/types.ts';
+
+export type { ApiKeyEntry };
 
 const VAULT_FILE = path.join(CONFIG_DIR, 'api-vault.json');
 
-export interface ApiKeyEntry {
-  id: string;
-  keyName: string;
-  provider: 'gemini' | 'openai' | 'anthropic' | 'ollama' | 'custom';
-  providerLabel?: string;
-  modelName: string;
-  encryptedKey: string;
-  isPrimary?: boolean;
-  updatedAt: string;
+export function getProviderPreset(providerId: string) {
+  return (
+    VAULT_PROVIDER_PRESETS.find((p) => p.id === providerId) ||
+    VAULT_PROVIDER_PRESETS[VAULT_PROVIDER_PRESETS.length - 1]
+  );
 }
-
-export const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
-  gemini: 'Google Gemini',
-  openai: 'OpenAI',
-  anthropic: 'Anthropic Claude',
-  ollama: 'Ollama Local',
-  custom: 'Outro Provedor',
-};
 
 export function resolveProviderLabel(provider: string, customLabel?: string): string {
   if (provider === 'custom' && customLabel && customLabel.trim()) {
     return customLabel.trim();
   }
-  return PROVIDER_DISPLAY_NAMES[provider] || customLabel?.trim() || provider;
+  const preset = VAULT_PROVIDER_PRESETS.find((p) => p.id === provider);
+  if (preset) return preset.name;
+  if ((provider as string) === 'ollama') return 'Custom / Ollama / Local';
+  return customLabel?.trim() || provider;
+}
+
+function normalizeEntry(
+  raw: Omit<Partial<ApiKeyEntry>, 'provider'> & { provider?: string }
+): ApiKeyEntry {
+  const mappedProvider: VaultProviderId =
+    raw.provider === 'ollama'
+      ? 'custom'
+      : VAULT_PROVIDER_PRESETS.some((p) => p.id === raw.provider)
+        ? (raw.provider as VaultProviderId)
+        : 'custom';
+
+  const preset = getProviderPreset(mappedProvider);
+  const apiFormat: ApiFormat =
+    raw.apiFormat === 'gemini' || raw.apiFormat === 'anthropic' || raw.apiFormat === 'openai_compatible'
+      ? raw.apiFormat
+      : preset.apiFormat;
+
+  const maxOutputChars =
+    typeof raw.maxOutputChars === 'number' && Number.isFinite(raw.maxOutputChars) && raw.maxOutputChars > 0
+      ? Math.round(raw.maxOutputChars)
+      : 3500;
+
+  const maxContextMessages =
+    typeof raw.maxContextMessages === 'number' &&
+    Number.isFinite(raw.maxContextMessages) &&
+    raw.maxContextMessages > 0
+      ? Math.round(raw.maxContextMessages)
+      : 14;
+
+  return {
+    id: raw.id || 'entry-' + Date.now(),
+    keyName: (raw.keyName || preset.name).trim(),
+    provider: mappedProvider,
+    providerLabel: resolveProviderLabel(mappedProvider, raw.providerLabel),
+    apiFormat,
+    endpointUrl: (raw.endpointUrl || preset.defaultEndpoint).trim(),
+    modelName: (raw.modelName || preset.defaultModel).trim(),
+    encryptedKey: raw.encryptedKey ?? '',
+    maxOutputChars,
+    maxContextMessages,
+    extraHeaders: typeof raw.extraHeaders === 'string' ? raw.extraHeaders : '',
+    isPrimary: Boolean(raw.isPrimary),
+    updatedAt: raw.updatedAt || new Date().toISOString(),
+  };
 }
 
 const DEFAULT_SAMPLE_VAULT: ApiKeyEntry[] = [
   {
     id: 'sample-1',
-    keyName: 'Gemini Pro Prod',
+    keyName: 'Gemini Principal',
     provider: 'gemini',
     providerLabel: 'Google Gemini',
+    apiFormat: 'gemini',
+    endpointUrl: 'https://generativelanguage.googleapis.com',
     modelName: 'gemini-4-hydrogen',
     encryptedKey: 'AIzaSyDemoKeyGeminiProduction2026',
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: '',
     isPrimary: true,
     updatedAt: new Date().toISOString(),
   },
   {
     id: 'sample-2',
-    keyName: 'OpenAI GPT-4o Key',
-    provider: 'openai',
-    providerLabel: 'OpenAI',
-    modelName: 'gpt-4o',
-    encryptedKey: 'sk-proj-demoOpenAIKeySample998877',
+    keyName: 'Groq Llama 3.3 70B',
+    provider: 'groq',
+    providerLabel: 'Groq',
+    apiFormat: 'openai_compatible',
+    endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+    modelName: 'llama-3.3-70b-versatile',
+    encryptedKey: 'gsk_demoGroqKeySample2026',
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: '',
     isPrimary: false,
     updatedAt: new Date().toISOString(),
   },
   {
     id: 'sample-3',
-    keyName: 'Claude Sonnet 3.5',
-    provider: 'anthropic',
-    providerLabel: 'Anthropic Claude',
-    modelName: 'claude-3-5-sonnet',
-    encryptedKey: 'sk-ant-api03-demoAnthropicKeySample1122',
+    keyName: 'OpenAI GPT-4o Mini',
+    provider: 'openai',
+    providerLabel: 'OpenAI',
+    apiFormat: 'openai_compatible',
+    endpointUrl: 'https://api.openai.com/v1/chat/completions',
+    modelName: 'gpt-4o-mini',
+    encryptedKey: 'sk-proj-demoOpenAIKeySample998877',
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: '',
     isPrimary: false,
     updatedAt: new Date().toISOString(),
   },
   {
     id: 'sample-4',
-    keyName: 'Ollama Llama3 Local',
-    provider: 'ollama',
-    providerLabel: 'Ollama Local',
-    modelName: 'llama3:latest',
-    encryptedKey: 'http://127.0.0.1:11434',
+    keyName: 'Anthropic Claude Sonnet',
+    provider: 'anthropic',
+    providerLabel: 'Anthropic Claude',
+    apiFormat: 'anthropic',
+    endpointUrl: 'https://api.anthropic.com/v1/messages',
+    modelName: 'claude-3-5-sonnet-latest',
+    encryptedKey: 'sk-ant-api03-demoAnthropicKeySample1122',
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: '',
+    isPrimary: false,
+    updatedAt: new Date().toISOString(),
+  },
+  {
+    id: 'sample-5',
+    keyName: 'Ollama Local',
+    provider: 'custom',
+    providerLabel: 'Custom / Ollama / Local',
+    apiFormat: 'openai_compatible',
+    endpointUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+    modelName: 'llama3.1',
+    encryptedKey: '',
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: '',
     isPrimary: false,
     updatedAt: new Date().toISOString(),
   },
@@ -84,35 +163,30 @@ export function loadVault(masterPasscode?: string): ApiKeyEntry[] {
       }));
     }
     const raw = fs.readFileSync(VAULT_FILE, 'utf-8');
-    const list = JSON.parse(raw) as Array<ApiKeyEntry & { companyOrTeam?: string }>;
-    return list.map((item) => ({
-      id: item.id,
-      keyName: item.keyName,
-      provider: item.provider,
-      providerLabel: resolveProviderLabel(item.provider, item.providerLabel),
-      modelName: item.modelName || 'gemini-4-hydrogen',
-      isPrimary: Boolean(item.isPrimary),
-      encryptedKey: decryptApiKey(item.encryptedKey, masterPasscode),
-      updatedAt: item.updatedAt,
-    }));
+    const list = JSON.parse(raw) as Array<Partial<ApiKeyEntry> & { provider?: string }>;
+    return list.map((item) => {
+      const normalized = normalizeEntry(item);
+      return {
+        ...normalized,
+        encryptedKey: normalized.encryptedKey
+          ? decryptApiKey(normalized.encryptedKey, masterPasscode)
+          : '',
+      };
+    });
   } catch {
     return DEFAULT_SAMPLE_VAULT;
   }
 }
 
-export function saveVault(entries: ApiKeyEntry[], masterPasscode?: string): void {
+export function saveVault(entries: ApiKeyEntry[], masterPasscode?: string): ApiKeyEntry[] {
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  const secured = entries.map((item) => ({
-    id: item.id,
-    keyName: item.keyName,
-    provider: item.provider,
-    providerLabel: resolveProviderLabel(item.provider, item.providerLabel),
-    modelName: item.modelName || 'gemini-4-hydrogen',
-    isPrimary: Boolean(item.isPrimary),
-    encryptedKey: encryptApiKey(item.encryptedKey, masterPasscode),
-    updatedAt: item.updatedAt,
+  const normalizedList = entries.map((item) => normalizeEntry(item));
+  const secured = normalizedList.map((item) => ({
+    ...item,
+    encryptedKey: item.encryptedKey ? encryptApiKey(item.encryptedKey, masterPasscode) : '',
   }));
   fs.writeFileSync(VAULT_FILE, JSON.stringify(secured, null, 2), 'utf-8');
+  return normalizedList;
 }
 
 export function getPrimaryApiKey(provider?: string): ApiKeyEntry | undefined {
@@ -126,6 +200,11 @@ export function getPrimaryApiKey(provider?: string): ApiKeyEntry | undefined {
   return provider ? list.find((item) => item.provider === provider) : list[0];
 }
 
+export function getVaultKeyById(id: string): ApiKeyEntry | undefined {
+  const list = loadVault();
+  return list.find((item) => item.id === id);
+}
+
 export function setPrimaryApiKey(id: string, masterPasscode?: string): ApiKeyEntry[] {
   const list = loadVault(masterPasscode);
   const updated = list.map((item) => ({
@@ -134,4 +213,14 @@ export function setPrimaryApiKey(id: string, masterPasscode?: string): ApiKeyEnt
   }));
   saveVault(updated, masterPasscode);
   return updated;
+}
+
+export function isDemoPlaceholderKey(key: string): boolean {
+  const trimmed = key.trim();
+  return (
+    trimmed.startsWith('AIzaSyDemoKey') ||
+    trimmed.startsWith('sk-proj-demoOpenAIKey') ||
+    trimmed.startsWith('sk-ant-api03-demoAnthropicKey') ||
+    trimmed.startsWith('gsk_demoGroqKey')
+  );
 }

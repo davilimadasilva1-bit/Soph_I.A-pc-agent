@@ -192,6 +192,7 @@ export default function App() {
               providers={status.providers}
               policy={status.policy}
               primaryKey={status.primaryKey}
+              vaultKeys={status.vaultKeys}
               onWorkspaceMutated={loadStatus}
               onOpenSettings={() => setActiveTab('settings')}
               onOpenApiKeys={() => setActiveTab('apikeys')}

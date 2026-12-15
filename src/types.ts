@@ -118,12 +118,195 @@ export interface ChatMessage {
   error?: string;
 }
 
+export type VaultProviderId =
+  | 'xai'
+  | 'groq'
+  | 'openai'
+  | 'gemini'
+  | 'anthropic'
+  | 'deepseek'
+  | 'openrouter'
+  | 'mistral'
+  | 'nvidia'
+  | 'custom';
+
+export type ApiFormat = 'openai_compatible' | 'gemini' | 'anthropic';
+
+export interface ApiKeyEntry {
+  id: string;
+  keyName: string;
+  provider: VaultProviderId;
+  providerLabel?: string;
+  apiFormat: ApiFormat;
+  endpointUrl: string;
+  modelName: string;
+  encryptedKey: string;
+  maxOutputChars: number;
+  maxContextMessages: number;
+  extraHeaders: string;
+  isPrimary?: boolean;
+  updatedAt: string;
+}
+
+export interface ProviderPreset {
+  id: VaultProviderId;
+  name: string;
+  apiFormat: ApiFormat;
+  formatLabel: string;
+  defaultModel: string;
+  suggestedModels: string[];
+  defaultEndpoint: string;
+  modelPlaceholder: string;
+}
+
+export const VAULT_PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    id: 'xai',
+    name: 'xAI Grok',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'grok-3-mini',
+    suggestedModels: ['grok-3-mini', 'grok-3', 'grok-3-fast', 'grok-2-latest'],
+    defaultEndpoint: 'https://api.x.ai/v1/chat/completions',
+    modelPlaceholder: 'ex: grok-3-mini, grok-3',
+  },
+  {
+    id: 'groq',
+    name: 'Groq',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'llama-3.3-70b-versatile',
+    suggestedModels: [
+      'llama-3.3-70b-versatile',
+      'llama-3.1-8b-instant',
+      'mixtral-8x7b-32768',
+      'qwen-qwq-32b',
+    ],
+    defaultEndpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    modelPlaceholder: 'ex: llama-3.3-70b-versatile',
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'gpt-4o-mini',
+    suggestedModels: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1', 'o4-mini'],
+    defaultEndpoint: 'https://api.openai.com/v1/chat/completions',
+    modelPlaceholder: 'ex: gpt-4o-mini, gpt-4o',
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    apiFormat: 'gemini',
+    formatLabel: 'Google Gemini',
+    defaultModel: 'gemini-2.5-flash',
+    suggestedModels: [
+      'gemini-4-hydrogen',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-3.5-flash-lite',
+    ],
+    defaultEndpoint: 'https://generativelanguage.googleapis.com',
+    modelPlaceholder: 'ex: gemini-2.5-flash, gemini-4-hydrogen',
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic Claude',
+    apiFormat: 'anthropic',
+    formatLabel: 'Anthropic Claude',
+    defaultModel: 'claude-3-5-sonnet-latest',
+    suggestedModels: [
+      'claude-3-5-sonnet-latest',
+      'claude-3-7-sonnet-latest',
+      'claude-3-5-haiku-latest',
+      'claude-3-opus-latest',
+    ],
+    defaultEndpoint: 'https://api.anthropic.com/v1/messages',
+    modelPlaceholder: 'ex: claude-3-5-sonnet-latest',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'deepseek-chat',
+    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
+    defaultEndpoint: 'https://api.deepseek.com/v1/chat/completions',
+    modelPlaceholder: 'ex: deepseek-chat, deepseek-reasoner',
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'openai/gpt-4o-mini',
+    suggestedModels: [
+      'openai/gpt-4o-mini',
+      'anthropic/claude-3.5-sonnet',
+      'google/gemini-2.5-flash',
+      'meta-llama/llama-3.3-70b-instruct',
+    ],
+    defaultEndpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    modelPlaceholder: 'ex: openai/gpt-4o-mini',
+  },
+  {
+    id: 'mistral',
+    name: 'Mistral AI',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'mistral-small-latest',
+    suggestedModels: ['mistral-small-latest', 'mistral-large-latest', 'codestral-latest'],
+    defaultEndpoint: 'https://api.mistral.ai/v1/chat/completions',
+    modelPlaceholder: 'ex: mistral-small-latest',
+  },
+  {
+    id: 'nvidia',
+    name: 'NVIDIA NIM',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'qwen/qwen4-35b-a3b',
+    suggestedModels: [
+      'qwen/qwen4-35b-a3b',
+      'meta/llama-3.3-70b-instruct',
+      'deepseek-ai/deepseek-r1',
+      'nvidia/llama-3.1-nemotron-70b-instruct',
+    ],
+    defaultEndpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    modelPlaceholder: 'ex: qwen/qwen4-35b-a3b, meta/llama-3.3-70b-instruct',
+  },
+  {
+    id: 'custom',
+    name: 'Custom / Ollama / Local',
+    apiFormat: 'openai_compatible',
+    formatLabel: 'OpenAI Compatível',
+    defaultModel: 'llama3.1',
+    suggestedModels: ['llama3.1', 'llama3:latest', 'qwen2.5-coder', 'mistral:latest'],
+    defaultEndpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+    modelPlaceholder: 'ex: llama3.1, qwen2.5-coder',
+  },
+];
+
 export interface ProviderStatus {
   id: string;
   label: string;
   model: string;
   configured: boolean;
   note: string;
+}
+
+export interface VaultKeySummary {
+  id: string;
+  keyName: string;
+  provider: VaultProviderId;
+  providerLabel: string;
+  apiFormat: ApiFormat;
+  endpointUrl: string;
+  modelName: string;
+  maxOutputChars: number;
+  maxContextMessages: number;
+  isPrimary: boolean;
+  hasKey: boolean;
 }
 
 export interface SystemStatus {
@@ -133,13 +316,8 @@ export interface SystemStatus {
   workspaceRoot: string;
   providers: ProviderStatus[];
   policy: PermissionPolicy;
-  primaryKey?: {
-    id: string;
-    keyName: string;
-    provider: string;
-    providerLabel: string;
-    modelName: string;
-  } | null;
+  primaryKey?: VaultKeySummary | null;
+  vaultKeys?: VaultKeySummary[];
   stats: {
     totalFiles: number;
     trashCount: number;

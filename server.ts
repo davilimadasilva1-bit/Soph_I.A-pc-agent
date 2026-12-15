@@ -4,7 +4,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import express, { type Request, type Response } from 'express';
-import type { McpServerConfig, PermissionPolicy, ProviderStatus } from './src/types.ts';
+import type {
+  ApiFormat,
+  McpServerConfig,
+  PermissionPolicy,
+  ProviderStatus,
+  VaultKeySummary,
+  VaultProviderId,
+} from './src/types.ts';
 import {
   DEFAULT_WORKSPACE_ROOT,
   appendAuditLog,
@@ -22,6 +29,7 @@ import {
   saveVault,
   getPrimaryApiKey,
   setPrimaryApiKey,
+  isDemoPlaceholderKey,
   type ApiKeyEntry,
 } from './server/vaultStorage.ts';
 import {
@@ -34,7 +42,7 @@ import {
   writeFileSafe,
 } from './server/filesystem.ts';
 import { executeCliCommandSafe } from './server/cli.ts';
-import { resolvePendingApproval, runAgentChat } from './server/agent.ts';
+import { resolvePendingApproval, runAgentChat, testVaultApiConnection } from './server/agent.ts';
 import { getCapabilityDecision } from './server/policy.ts';
 
 ensureInitialized();
@@ -101,6 +109,22 @@ function getProvidersStatus(): ProviderStatus[] {
   ];
 }
 
+function toVaultSummary(entry: ApiKeyEntry): VaultKeySummary {
+  return {
+    id: entry.id,
+    keyName: entry.keyName,
+    provider: entry.provider,
+    providerLabel: entry.providerLabel || entry.provider,
+    apiFormat: entry.apiFormat,
+    endpointUrl: entry.endpointUrl,
+    modelName: entry.modelName,
+    maxOutputChars: entry.maxOutputChars,
+    maxContextMessages: entry.maxContextMessages,
+    isPrimary: Boolean(entry.isPrimary),
+    hasKey: Boolean(entry.encryptedKey && !isDemoPlaceholderKey(entry.encryptedKey)),
+  };
+}
+
 // System & Status
 app.get('/api/status', (_req: Request, res: Response) => {
   const policy = loadPolicy();
@@ -109,6 +133,7 @@ app.get('/api/status', (_req: Request, res: Response) => {
   const audit = loadAuditLogs();
   const trash = loadTrashItems();
 
+  const vault = loadVault();
   const primary = getPrimaryApiKey();
 
   res.json({
@@ -118,15 +143,8 @@ app.get('/api/status', (_req: Request, res: Response) => {
     workspaceRoot: root,
     providers: getProvidersStatus(),
     policy,
-    primaryKey: primary
-      ? {
-          id: primary.id,
-          keyName: primary.keyName,
-          provider: primary.provider,
-          providerLabel: primary.providerLabel || primary.provider,
-          modelName: primary.modelName,
-        }
-      : null,
+    primaryKey: primary ? toVaultSummary(primary) : null,
+    vaultKeys: vault.map(toVaultSummary),
     stats: {
       totalFiles: fs.existsSync(root) ? countAllFiles(root, policy) : 0,
       trashCount: trash.length,
@@ -262,15 +280,15 @@ app.post('/api/vault/save', (req: Request, res: Response) => {
       res.status(400).json({ error: 'Lista de chaves inválida.' });
       return;
     }
-    saveVault(entries, masterPasscode);
+    const normalized = saveVault(entries, masterPasscode);
     appendAuditLog({
       actor: 'user',
       action: 'update_api_vault',
       target: 'Cofre de Chaves Criptografado',
       status: 'allowed',
-      detail: `${entries.length} chave(s) gerenciada(s) no cofre`,
+      detail: `${normalized.length} chave(s) gerenciada(s) no cofre`,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, entries: normalized });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar cofre.' });
   }
@@ -290,11 +308,49 @@ app.post('/api/vault/set-primary', (req: Request, res: Response) => {
       action: 'set_primary_api_key',
       target: chosen ? `${chosen.keyName} (${chosen.providerLabel || chosen.provider})` : id,
       status: 'allowed',
-      detail: `Chave definida como API principal da soph_I.A`,
+      detail: `Chave definida como API ativa da soph_I.A`,
     });
     res.json({ ok: true, entries: updated, primaryKey: chosen });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao definir chave principal.' });
+  }
+});
+
+app.post('/api/vault/test', async (req: Request, res: Response) => {
+  try {
+    const {
+      provider,
+      providerLabel,
+      apiFormat,
+      endpointUrl,
+      modelName,
+      apiKey,
+      extraHeaders,
+    } = req.body as {
+      provider?: VaultProviderId;
+      providerLabel?: string;
+      apiFormat?: ApiFormat;
+      endpointUrl?: string;
+      modelName?: string;
+      apiKey?: string;
+      extraHeaders?: string;
+    };
+
+    const result = await testVaultApiConnection({
+      provider: provider || 'openai',
+      providerLabel,
+      apiFormat: apiFormat || 'openai_compatible',
+      endpointUrl: endpointUrl || '',
+      modelName: modelName || '',
+      apiKey: apiKey || '',
+      extraHeaders: extraHeaders || '',
+    });
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao testar conexão com a API.',
+    });
   }
 });
 
@@ -368,21 +424,22 @@ app.delete('/api/audit', (_req: Request, res: Response) => {
   res.json({ entries: [] });
 });
 
-// Gemini Agent APIs
+// Multi-provider Agent APIs
 app.post('/api/agent/chat', async (req: Request, res: Response) => {
   try {
-    const { history, model } = req.body as {
+    const { history, model, apiKeyId } = req.body as {
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       model?: string;
+      apiKeyId?: string;
     };
     if (!Array.isArray(history) || history.length === 0) {
       res.status(400).json({ error: 'Histórico de mensagens inválido.' });
       return;
     }
-    const output = await runAgentChat(history, model);
+    const output = await runAgentChat(history, model, apiKeyId);
     res.json(output);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Erro ao processar agente Gemini.';
+    const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
     res.status(500).json({ error: message });
   }
 });

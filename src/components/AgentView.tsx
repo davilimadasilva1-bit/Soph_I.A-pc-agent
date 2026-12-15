@@ -17,6 +17,7 @@ interface AgentViewProps {
   providers: ProviderStatus[];
   policy: PermissionPolicy;
   primaryKey?: SystemStatus['primaryKey'];
+  vaultKeys?: SystemStatus['vaultKeys'];
   onWorkspaceMutated: () => void;
   onOpenSettings: () => void;
   onOpenApiKeys?: () => void;
@@ -26,13 +27,14 @@ export function AgentView({
   providers,
   policy,
   primaryKey,
+  vaultKeys = [],
   onWorkspaceMutated,
   onOpenSettings,
   onOpenApiKeys,
 }: AgentViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [selectedModel, setSelectedModel] = useState('gemini-4-hydrogen');
+  const [selectedKeyId, setSelectedKeyId] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
@@ -42,9 +44,15 @@ export function AgentView({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, loading]);
 
-  const geminiConfigured = providers.some(
-    (p) => p.id.startsWith('gemini') && p.configured
-  );
+  const effectiveKey =
+    vaultKeys.find((k) => k.id === selectedKeyId) ||
+    primaryKey ||
+    vaultKeys[0] ||
+    null;
+
+  const anyApiReady =
+    Boolean(effectiveKey?.hasKey || effectiveKey?.provider === 'custom') ||
+    providers.some((p) => p.configured);
 
   async function sendPrompt() {
     const text = input.trim();
@@ -70,7 +78,11 @@ export function AgentView({
       const res = await fetch('/api/agent/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ history: historyPayload, model: selectedModel }),
+        body: JSON.stringify({
+          history: historyPayload,
+          apiKeyId: effectiveKey?.id,
+          model: effectiveKey?.modelName,
+        }),
       });
 
       const data = await res.json();
@@ -182,16 +194,18 @@ export function AgentView({
       {/* Sub-header toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-3 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-          {primaryKey && (
+          {effectiveKey && (
             <button
               type="button"
               onClick={onOpenApiKeys}
-              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-              title="Clique para gerenciar as chaves de API"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+              title="Clique para editar chaves, modelos e limites"
             >
               <Key className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-              <span>API Principal: {primaryKey.keyName}</span>
-              <span className="text-emerald-600/70 dark:text-emerald-400/70 font-normal">({primaryKey.providerLabel})</span>
+              <span>{effectiveKey.isPrimary ? 'API Ativa:' : 'API:'} {effectiveKey.keyName}</span>
+              <span className="text-emerald-600/80 dark:text-emerald-400/80 font-normal">
+                ({effectiveKey.providerLabel})
+              </span>
             </button>
           )}
           <span className="font-medium text-slate-900 dark:text-slate-200">
@@ -224,16 +238,23 @@ export function AgentView({
             className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400"
           >
             <Cpu className="h-3.5 w-3.5" />
-            <span className="whitespace-nowrap">Modelo</span>
+            <span className="whitespace-nowrap">API / Modelo</span>
           </label>
           <select
             id="agent-model-select"
-            value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            value={effectiveKey?.id || ''}
+            onChange={(e) => setSelectedKeyId(e.target.value)}
+            className="max-w-[260px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
-            <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Recomendado)</option>
-            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Rápido)</option>
+            {vaultKeys.length > 0 ? (
+              vaultKeys.map((vk) => (
+                <option key={vk.id} value={vk.id}>
+                  {vk.providerLabel} · {vk.modelName} {vk.isPrimary ? '(Ativa)' : ''}
+                </option>
+              ))
+            ) : (
+              <option value="">Google Gemini · gemini-4-hydrogen</option>
+            )}
           </select>
 
           <button
@@ -247,9 +268,9 @@ export function AgentView({
         </div>
       </div>
 
-      {!geminiConfigured && (
+      {!anyApiReady && (
         <div className="border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
-          Chave Gemini não detectada no servidor. Configure a chave em Chaves de API no menu lateral para ativar a assistente.
+          Nenhuma chave real ativa detectada. Configure sua chave na aba Chaves de API no menu lateral para ativar a assistente.
         </div>
       )}
 

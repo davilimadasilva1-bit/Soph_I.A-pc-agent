@@ -1,79 +1,211 @@
 import crypto from 'crypto';
-import fs from 'fs';
 import { GoogleGenAI, type Content, type FunctionCall, type Part } from '@google/genai';
 import type {
   AgentTraceStep,
+  ApiFormat,
   PendingApproval,
   PermissionAction,
+  VaultProviderId,
 } from '../src/types.ts';
 import { appendAuditLog, loadMcpServers, loadPolicy } from './storage.ts';
 import { getCapabilityDecision, isExtensionProtected, resolveTargetPath } from './policy.ts';
 import { readFileSafe } from './filesystem.ts';
-import { TOOL_METADATA, executeMcpTool, getActiveGeminiDeclarations } from './mcp.ts';
-import { getPrimaryApiKey, loadVault } from './vaultStorage.ts';
+import {
+  TOOL_METADATA,
+  executeMcpTool,
+  getActiveAnthropicTools,
+  getActiveGeminiDeclarations,
+  getActiveOpenAiTools,
+} from './mcp.ts';
+import {
+  getPrimaryApiKey,
+  getProviderPreset,
+  getVaultKeyById,
+  isDemoPlaceholderKey,
+  loadVault,
+} from './vaultStorage.ts';
 
-const ALLOWED_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+export interface AgentRuntimeConfig {
+  apiFormat: ApiFormat;
+  provider: VaultProviderId;
+  providerLabel: string;
+  endpointUrl: string;
+  modelName: string;
+  apiKey: string;
+  maxOutputChars: number;
+  maxContextMessages: number;
+  extraHeaders: Record<string, string>;
+}
+
+interface UnifiedToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface UnifiedToolResult {
+  callId: string;
+  name: string;
+  response: Record<string, unknown>;
+}
+
+type UnifiedMessage =
+  | { role: 'user'; text: string }
+  | { role: 'assistant_text'; text: string }
+  | {
+      role: 'assistant_calls';
+      text?: string;
+      calls: UnifiedToolCall[];
+      geminiContent?: Content;
+    }
+  | { role: 'tool_results'; results: UnifiedToolResult[] };
 
 interface PendingSessionState {
   approval: PendingApproval;
-  model: string;
-  contents: Content[];
-  currentCall: FunctionCall;
-  remainingCalls: FunctionCall[];
-  collectedResponses: Part[];
+  runtime: AgentRuntimeConfig;
+  messages: UnifiedMessage[];
+  currentCall: UnifiedToolCall;
+  remainingCalls: UnifiedToolCall[];
+  collectedResults: UnifiedToolResult[];
   traces: AgentTraceStep[];
 }
 
 const pendingStore = new Map<string, PendingSessionState>();
 
-function resolveGeminiApiKey(): string {
-  // 1. Check primary key configured in vault
-  try {
-    const primary = getPrimaryApiKey('gemini');
-    if (primary && primary.encryptedKey && !primary.encryptedKey.startsWith('AIzaSyDemoKey')) {
-      return primary.encryptedKey;
+export function parseExtraHeaders(raw?: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (!raw) return headers;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    if (key && val) {
+      headers[key] = val;
     }
-  } catch {
-    // continue
   }
-
-  // 2. Check process.env.GEMINI_API_KEY
-  const envKey = process.env.GEMINI_API_KEY;
-  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
-    return envKey;
-  }
-
-  // 3. Fallback to any non-demo gemini key in vault
-  try {
-    const list = loadVault();
-    const anyGemini = list.find(
-      (k) => k.provider === 'gemini' && k.encryptedKey && !k.encryptedKey.startsWith('AIzaSyDemoKey')
-    );
-    if (anyGemini) {
-      return anyGemini.encryptedKey;
-    }
-  } catch {
-    // continue
-  }
-
-  throw new Error(
-    'GEMINI_API_KEY não configurada. Defina sua chave como Principal em "Chaves de API" no menu lateral ou configure a GEMINI_API_KEY.'
-  );
+  return headers;
 }
 
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = resolveGeminiApiKey();
+function normalizeOpenAiEndpoint(url: string): string {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (!clean) return 'https://api.openai.com/v1/chat/completions';
+  if (clean.endsWith('/chat/completions')) return clean;
+  if (clean.endsWith('/chat')) return `${clean}/completions`;
+  if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return `${clean}/v1/chat/completions`;
+    }
+  } catch {
+    // keep clean as-is if not a full URL
+  }
+  return clean;
+}
+
+function normalizeAnthropicEndpoint(url: string): string {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (!clean) return 'https://api.anthropic.com/v1/messages';
+  if (clean.endsWith('/messages')) return clean;
+  if (clean.endsWith('/v1')) return `${clean}/messages`;
+  return clean;
+}
+
+function resolveRuntimeConfig(
+  requestedApiKeyId?: string,
+  requestedModel?: string
+): AgentRuntimeConfig {
+  const entry = requestedApiKeyId ? getVaultKeyById(requestedApiKeyId) : getPrimaryApiKey();
+  const envGeminiKey =
+    process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+      ? process.env.GEMINI_API_KEY
+      : '';
+
+  if (entry) {
+    let apiKey = entry.encryptedKey.trim();
+
+    if (entry.apiFormat === 'gemini') {
+      if (!apiKey || isDemoPlaceholderKey(apiKey)) {
+        if (envGeminiKey) {
+          apiKey = envGeminiKey;
+        } else {
+          throw new Error(
+            `A chave "${entry.keyName}" está com token de demonstração ou vazia. Edite-a na aba "Chaves de API" e insira sua API Key real.`
+          );
+        }
+      }
+    } else {
+      if (isDemoPlaceholderKey(apiKey)) {
+        throw new Error(
+          `A chave "${entry.keyName}" (${entry.providerLabel || entry.provider}) está com token de demonstração. Clique em "Editar" na aba Chaves de API e informe sua chave real.`
+        );
+      }
+      if (!apiKey && entry.provider !== 'custom') {
+        throw new Error(
+          `API Key não preenchida para "${entry.keyName}". Edite esta chave na aba "Chaves de API".`
+        );
+      }
+    }
+
+    const preset = getProviderPreset(entry.provider);
+    return {
+      apiFormat: entry.apiFormat || preset.apiFormat,
+      provider: entry.provider,
+      providerLabel: entry.providerLabel || preset.name,
+      endpointUrl: entry.endpointUrl || preset.defaultEndpoint,
+      modelName: (requestedModel || entry.modelName || preset.defaultModel).trim(),
+      apiKey,
+      maxOutputChars: entry.maxOutputChars || 3500,
+      maxContextMessages: entry.maxContextMessages || 14,
+      extraHeaders: parseExtraHeaders(entry.extraHeaders),
+    };
+  }
+
+  // Fallback to any non-demo Gemini key or env
+  const vaultGemini = loadVault().find(
+    (k) => k.apiFormat === 'gemini' && k.encryptedKey && !isDemoPlaceholderKey(k.encryptedKey)
+  );
+  const fallbackKey = vaultGemini?.encryptedKey || envGeminiKey;
+  if (!fallbackKey) {
+    throw new Error(
+      'Nenhuma API configurada. Cadastre e ative uma chave na aba "Chaves de API".'
+    );
+  }
+
+  return {
+    apiFormat: 'gemini',
+    provider: 'gemini',
+    providerLabel: 'Google Gemini',
+    endpointUrl: 'https://generativelanguage.googleapis.com',
+    modelName: (requestedModel || 'gemini-4-hydrogen').trim(),
+    apiKey: fallbackKey,
+    maxOutputChars: 3500,
+    maxContextMessages: 14,
+    extraHeaders: {},
+  };
+}
+
+function createGeminiClient(runtime: AgentRuntimeConfig): GoogleGenAI {
+  const defaultBase = 'https://generativelanguage.googleapis.com';
+  const cleanEndpoint = runtime.endpointUrl.trim().replace(/\/+$/, '');
+  const useCustomBase = cleanEndpoint && cleanEndpoint !== defaultBase;
+
   return new GoogleGenAI({
-    apiKey,
+    apiKey: runtime.apiKey,
     httpOptions: {
+      ...(useCustomBase ? { baseUrl: cleanEndpoint } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
+        ...runtime.extraHeaders,
       },
     },
   });
 }
 
-function buildSystemInstruction(): string {
+function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
   const policy = loadPolicy();
   const mcpServers = loadMcpServers().filter((s) => s.enabled);
 
@@ -81,6 +213,7 @@ function buildSystemInstruction(): string {
     'Você é a soph_I.A (grafada exatamente como soph_I.A), uma assistente técnica e agente autônoma de IA para gerenciamento de arquivos locais de PC, MCP e terminal CLI.',
     'Identidade mandatória: Seu nome é unicamente soph_I.A. NUNCA se chame de Kerno ou de qualquer outro nome. Ao cumprimentar ou falar sobre si mesma, diga sempre que é a soph_I.A.',
     'Responda sempre em Português (Brasil), de forma direta, precisa e clara.',
+    `Limite recomendado de resposta: no máximo ${runtime.maxOutputChars} caracteres.`,
     `Escopo atual configurado: ${policy.scopeMode}.`,
     `Pastas autorizadas: ${policy.allowedRoots.join(', ')}.`,
     `Extensões protegidas: ${policy.protectedExtensions.join(', ')}.`,
@@ -101,7 +234,7 @@ function buildSystemInstruction(): string {
   ].join('\n');
 }
 
-function buildPendingApproval(call: FunctionCall): PendingApproval {
+function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
   const name = call.name || 'unknown_tool';
   const args = (call.args || {}) as Record<string, unknown>;
   const meta = TOOL_METADATA[name] || {
@@ -172,7 +305,7 @@ function buildPendingApproval(call: FunctionCall): PendingApproval {
   };
 }
 
-function precheckSecurity(call: FunctionCall): string | null {
+function precheckSecurity(call: UnifiedToolCall): string | null {
   const name = call.name || '';
   const args = (call.args || {}) as Record<string, unknown>;
   const policy = loadPolicy();
@@ -226,16 +359,288 @@ export interface AgentTurnOutput {
   pendingApproval?: PendingApproval;
 }
 
+function clampOutputText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (!maxChars || maxChars <= 0 || trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars)}\n\n...(resposta limitada a ${maxChars} caracteres pelas configurações da API)`;
+}
+
+async function callProviderModel(
+  runtime: AgentRuntimeConfig,
+  messages: UnifiedMessage[],
+  includeTools = true
+): Promise<{
+  text: string;
+  calls: UnifiedToolCall[];
+  geminiContent?: Content;
+}> {
+  const systemInstruction = buildSystemInstruction(runtime);
+  const maxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
+
+  if (runtime.apiFormat === 'gemini') {
+    const ai = createGeminiClient(runtime);
+    const contents: Content[] = messages.map((m) => {
+      if (m.role === 'user') {
+        return { role: 'user', parts: [{ text: m.text }] };
+      }
+      if (m.role === 'assistant_text') {
+        return { role: 'model', parts: [{ text: m.text }] };
+      }
+      if (m.role === 'assistant_calls') {
+        if (m.geminiContent) return m.geminiContent;
+        const parts: Part[] = [];
+        if (m.text) parts.push({ text: m.text });
+        for (const c of m.calls) {
+          parts.push({ functionCall: { id: c.id, name: c.name, args: c.args } });
+        }
+        return { role: 'model', parts };
+      }
+      return {
+        role: 'user',
+        parts: m.results.map((r) => ({
+          functionResponse: { id: r.callId, name: r.name, response: r.response },
+        })),
+      };
+    });
+
+    const declarations = includeTools ? getActiveGeminiDeclarations() : [];
+    const response = await ai.models.generateContent({
+      model: runtime.modelName,
+      contents,
+      config: {
+        systemInstruction,
+        maxOutputTokens: maxTokens,
+        tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
+      },
+    });
+
+    const modelContent = response.candidates?.[0]?.content;
+    const rawCalls: FunctionCall[] = response.functionCalls || [];
+    const calls: UnifiedToolCall[] = rawCalls.map((fc) => ({
+      id: fc.id || crypto.randomUUID(),
+      name: fc.name || 'unknown_tool',
+      args: (fc.args || {}) as Record<string, unknown>,
+    }));
+
+    return {
+      text: (response.text || '').trim(),
+      calls,
+      geminiContent: modelContent,
+    };
+  }
+
+  if (runtime.apiFormat === 'anthropic') {
+    const endpoint = normalizeAnthropicEndpoint(runtime.endpointUrl);
+    const apiMessages: Array<Record<string, unknown>> = [];
+
+    for (const m of messages) {
+      if (m.role === 'user') {
+        apiMessages.push({ role: 'user', content: m.text });
+      } else if (m.role === 'assistant_text') {
+        apiMessages.push({ role: 'assistant', content: m.text });
+      } else if (m.role === 'assistant_calls') {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (m.text) blocks.push({ type: 'text', text: m.text });
+        for (const c of m.calls) {
+          blocks.push({ type: 'tool_use', id: c.id, name: c.name, input: c.args });
+        }
+        apiMessages.push({ role: 'assistant', content: blocks });
+      } else if (m.role === 'tool_results') {
+        apiMessages.push({
+          role: 'user',
+          content: m.results.map((r) => ({
+            type: 'tool_result',
+            tool_use_id: r.callId,
+            content: JSON.stringify(r.response),
+          })),
+        });
+      }
+    }
+
+    const tools = includeTools ? getActiveAnthropicTools() : [];
+    const body: Record<string, unknown> = {
+      model: runtime.modelName,
+      max_tokens: maxTokens,
+      system: systemInstruction,
+      messages: apiMessages,
+    };
+    if (tools.length > 0) {
+      body.tools = tools;
+    }
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': runtime.apiKey,
+        'anthropic-version': '2023-06-01',
+        ...runtime.extraHeaders,
+      },
+      body: JSON.stringify(body),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: { message?: string };
+      content?: Array<{
+        type: string;
+        text?: string;
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+      }>;
+    };
+
+    if (!res.ok) {
+      throw new Error(data?.error?.message || `Erro Anthropic (${res.status}) ao chamar ${endpoint}`);
+    }
+
+    const blocks = Array.isArray(data.content) ? data.content : [];
+    const text = blocks
+      .filter((b) => b.type === 'text' && b.text)
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+
+    const calls: UnifiedToolCall[] = blocks
+      .filter((b) => b.type === 'tool_use' && b.name)
+      .map((b) => ({
+        id: b.id || crypto.randomUUID(),
+        name: b.name || 'unknown_tool',
+        args: (b.input || {}) as Record<string, unknown>,
+      }));
+
+    return { text, calls };
+  }
+
+  // OpenAI-Compatible (xAI Grok, Groq, OpenAI, DeepSeek, OpenRouter, Mistral AI, Custom/Ollama/Local)
+  const endpoint = normalizeOpenAiEndpoint(runtime.endpointUrl);
+  const apiMessages: Array<Record<string, unknown>> = [
+    { role: 'system', content: systemInstruction },
+  ];
+
+  for (const m of messages) {
+    if (m.role === 'user') {
+      apiMessages.push({ role: 'user', content: m.text });
+    } else if (m.role === 'assistant_text') {
+      apiMessages.push({ role: 'assistant', content: m.text });
+    } else if (m.role === 'assistant_calls') {
+      apiMessages.push({
+        role: 'assistant',
+        content: m.text || null,
+        tool_calls: m.calls.map((c) => ({
+          id: c.id,
+          type: 'function',
+          function: {
+            name: c.name,
+            arguments: JSON.stringify(c.args || {}),
+          },
+        })),
+      });
+    } else if (m.role === 'tool_results') {
+      for (const r of m.results) {
+        apiMessages.push({
+          role: 'tool',
+          tool_call_id: r.callId,
+          content: JSON.stringify(r.response),
+        });
+      }
+    }
+  }
+
+  const tools = includeTools ? getActiveOpenAiTools() : [];
+  const body: Record<string, unknown> = {
+    model: runtime.modelName,
+    messages: apiMessages,
+    max_tokens: maxTokens,
+  };
+  if (tools.length > 0) {
+    body.tools = tools;
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...runtime.extraHeaders,
+  };
+  if (runtime.apiKey) {
+    headers.Authorization = `Bearer ${runtime.apiKey}`;
+  }
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+
+  const rawBody = await res.text().catch(() => '');
+  let data: {
+    error?: { message?: string } | string;
+    message?: string;
+    detail?: string;
+    title?: string;
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        reasoning_content?: string | null;
+        tool_calls?: Array<{
+          id?: string;
+          function?: { name?: string; arguments?: string };
+        }>;
+      };
+    }>;
+  } = {};
+
+  if (rawBody) {
+    try {
+      data = JSON.parse(rawBody) as typeof data;
+    } catch {
+      // plain text error body
+    }
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof data?.error === 'string'
+        ? data.error
+        : data?.error?.message ||
+          data?.detail ||
+          data?.message ||
+          data?.title ||
+          rawBody.trim().slice(0, 240) ||
+          `Erro HTTP ${res.status} em ${endpoint}`;
+    throw new Error(`${runtime.providerLabel}: ${errMsg}`);
+  }
+
+  const msg = data.choices?.[0]?.message;
+  const text = (msg?.content || msg?.reasoning_content || '').trim();
+  const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+  const calls: UnifiedToolCall[] = rawCalls.map((tc) => {
+    let parsedArgs: Record<string, unknown> = {};
+    if (tc.function?.arguments) {
+      try {
+        parsedArgs = JSON.parse(tc.function.arguments) as Record<string, unknown>;
+      } catch {
+        parsedArgs = {};
+      }
+    }
+    return {
+      id: tc.id || crypto.randomUUID(),
+      name: tc.function?.name || 'unknown_tool',
+      args: parsedArgs,
+    };
+  });
+
+  return { text, calls };
+}
+
 async function processToolQueue(
-  ai: GoogleGenAI,
-  model: string,
-  contents: Content[],
-  calls: FunctionCall[],
-  collectedResponses: Part[],
+  runtime: AgentRuntimeConfig,
+  messages: UnifiedMessage[],
+  calls: UnifiedToolCall[],
+  collectedResults: UnifiedToolResult[],
   traces: AgentTraceStep[]
 ): Promise<
   | { paused: true; output: AgentTurnOutput }
-  | { paused: false; nextContents: Content[] }
+  | { paused: false; nextMessages: UnifiedMessage[] }
 > {
   const policy = loadPolicy();
 
@@ -247,9 +652,7 @@ async function processToolQueue(
 
     if (!meta) {
       const errResult = { error: `Ferramenta desconhecida: ${name}` };
-      collectedResponses.push({
-        functionResponse: { id: call.id, name, response: errResult },
-      });
+      collectedResults.push({ callId: call.id, name, response: errResult });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -261,7 +664,6 @@ async function processToolQueue(
       continue;
     }
 
-    // Check capability permission
     const capDecision: PermissionAction = getCapabilityDecision(meta.capabilityKey, policy);
     const mcpOverallDecision: PermissionAction = getCapabilityDecision('runMcpTool', policy);
     const effectiveDecision: PermissionAction =
@@ -271,7 +673,6 @@ async function processToolQueue(
           ? 'ask'
           : 'allow';
 
-    // Run deterministic security/path check first
     const securityBlock = precheckSecurity(call);
     if (securityBlock) {
       appendAuditLog({
@@ -281,9 +682,7 @@ async function processToolQueue(
         status: 'denied',
         detail: securityBlock,
       });
-      collectedResponses.push({
-        functionResponse: { id: call.id, name, response: { error: securityBlock } },
-      });
+      collectedResults.push({ callId: call.id, name, response: { error: securityBlock } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -304,9 +703,7 @@ async function processToolQueue(
         status: 'denied',
         detail: reason,
       });
-      collectedResponses.push({
-        functionResponse: { id: call.id, name, response: { error: reason } },
-      });
+      collectedResults.push({ callId: call.id, name, response: { error: reason } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -338,11 +735,11 @@ async function processToolQueue(
 
       pendingStore.set(approval.id, {
         approval,
-        model,
-        contents,
+        runtime,
+        messages,
         currentCall: call,
         remainingCalls: calls.slice(i + 1),
-        collectedResponses: [...collectedResponses],
+        collectedResults: [...collectedResults],
         traces: [...traces],
       });
 
@@ -351,19 +748,16 @@ async function processToolQueue(
         output: {
           status: 'awaiting_approval',
           text: '',
-          model,
+          model: runtime.modelName,
           traces,
           pendingApproval: approval,
         },
       };
     }
 
-    // Execute directly when allowed
     try {
       const result = await executeMcpTool(name, args, 'agent');
-      collectedResponses.push({
-        functionResponse: { id: call.id, name, response: { result } },
-      });
+      collectedResults.push({ callId: call.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -374,9 +768,7 @@ async function processToolQueue(
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro na ferramenta.';
-      collectedResponses.push({
-        functionResponse: { id: call.id, name, response: { error: msg } },
-      });
+      collectedResults.push({ callId: call.id, name, response: { error: msg } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -388,14 +780,11 @@ async function processToolQueue(
     }
   }
 
-  const nextContents: Content[] = [
-    ...contents,
-    {
-      role: 'user',
-      parts: collectedResponses,
-    },
+  const nextMessages: UnifiedMessage[] = [
+    ...messages,
+    { role: 'tool_results', results: collectedResults },
   ];
-  return { paused: false, nextContents };
+  return { paused: false, nextMessages };
 }
 
 function summarizeResult(toolName: string, result: unknown): string {
@@ -425,50 +814,38 @@ function summarizeResult(toolName: string, result: unknown): string {
 }
 
 async function continueAgentLoop(
-  ai: GoogleGenAI,
-  model: string,
-  initialContents: Content[],
+  runtime: AgentRuntimeConfig,
+  initialMessages: UnifiedMessage[],
   traces: AgentTraceStep[]
 ): Promise<AgentTurnOutput> {
-  let contents = initialContents;
+  let messages = initialMessages;
   const maxSteps = 8;
 
   for (let step = 0; step < maxSteps; step += 1) {
-    const declarations = getActiveGeminiDeclarations();
-    const response = await ai.models.generateContent({
-      model,
-      contents,
-      config: {
-        systemInstruction: buildSystemInstruction(),
-        tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
-      },
-    });
+    const res = await callProviderModel(runtime, messages, true);
 
-    const modelContent = response.candidates?.[0]?.content;
-    const calls = response.functionCalls;
-
-    if (calls && calls.length > 0 && modelContent) {
-      const updatedContents: Content[] = [...contents, modelContent];
-      const queueRes = await processToolQueue(
-        ai,
-        model,
-        updatedContents,
-        calls,
-        [],
-        traces
-      );
-
+    if (res.calls.length > 0) {
+      const updatedMessages: UnifiedMessage[] = [
+        ...messages,
+        {
+          role: 'assistant_calls',
+          text: res.text || undefined,
+          calls: res.calls,
+          geminiContent: res.geminiContent,
+        },
+      ];
+      const queueRes = await processToolQueue(runtime, updatedMessages, res.calls, [], traces);
       if (queueRes.paused) {
         return queueRes.output;
       }
-      contents = queueRes.nextContents;
+      messages = queueRes.nextMessages;
       continue;
     }
 
     return {
       status: 'completed',
-      text: (response.text || 'Concluído.').trim(),
-      model,
+      text: clampOutputText(res.text || 'Concluído.', runtime.maxOutputChars),
+      model: runtime.modelName,
       traces,
     };
   }
@@ -476,29 +853,28 @@ async function continueAgentLoop(
   return {
     status: 'completed',
     text: 'Limite de etapas do agente atingido para esta solicitação.',
-    model,
+    model: runtime.modelName,
     traces,
   };
 }
 
 export async function runAgentChat(
   history: Array<{ role: 'user' | 'assistant'; text: string }>,
-  requestedModel?: string
+  requestedModel?: string,
+  requestedApiKeyId?: string
 ): Promise<AgentTurnOutput> {
-  const model = ALLOWED_MODELS.has(requestedModel || '')
-    ? String(requestedModel)
-    : 'gemini-4-hydrogen';
+  const runtime = resolveRuntimeConfig(requestedApiKeyId, requestedModel);
+  const filtered = history.filter((m) => m.text.trim().length > 0);
+  const sliced = filtered.slice(-Math.max(1, runtime.maxContextMessages || 14));
 
-  const ai = createGeminiClient();
-  const contents: Content[] = history
-    .filter((m) => m.text.trim().length > 0)
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.text }],
-    }));
+  const messages: UnifiedMessage[] = sliced.map((m) =>
+    m.role === 'assistant'
+      ? { role: 'assistant_text', text: m.text }
+      : { role: 'user', text: m.text }
+  );
 
   const traces: AgentTraceStep[] = [];
-  return continueAgentLoop(ai, model, contents, traces);
+  return continueAgentLoop(runtime, messages, traces);
 }
 
 export async function resolvePendingApproval(
@@ -511,8 +887,7 @@ export async function resolvePendingApproval(
   }
   pendingStore.delete(actionId);
 
-  const ai = createGeminiClient();
-  const { currentCall, remainingCalls, collectedResponses, contents, traces, model, approval } =
+  const { runtime, currentCall, remainingCalls, collectedResults, messages, traces, approval } =
     session;
   const name = currentCall.name || 'unknown_tool';
   const args = (currentCall.args || {}) as Record<string, unknown>;
@@ -526,9 +901,7 @@ export async function resolvePendingApproval(
       status: 'denied',
       detail: reason,
     });
-    collectedResponses.push({
-      functionResponse: { id: currentCall.id, name, response: { error: reason } },
-    });
+    collectedResults.push({ callId: currentCall.id, name, response: { error: reason } });
     traces.push({
       id: crypto.randomUUID(),
       toolName: name,
@@ -540,9 +913,7 @@ export async function resolvePendingApproval(
   } else {
     try {
       const result = await executeMcpTool(name, args, 'agent');
-      collectedResponses.push({
-        functionResponse: { id: currentCall.id, name, response: { result } },
-      });
+      collectedResults.push({ callId: currentCall.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -553,9 +924,7 @@ export async function resolvePendingApproval(
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro ao executar ferramenta aprovada.';
-      collectedResponses.push({
-        functionResponse: { id: currentCall.id, name, response: { error: msg } },
-      });
+      collectedResults.push({ callId: currentCall.id, name, response: { error: msg } });
       traces.push({
         id: crypto.randomUUID(),
         toolName: name,
@@ -567,28 +936,82 @@ export async function resolvePendingApproval(
     }
   }
 
-  // Process any remaining function calls from the same model turn
   if (remainingCalls.length > 0) {
     const queueRes = await processToolQueue(
-      ai,
-      model,
-      contents,
+      runtime,
+      messages,
       remainingCalls,
-      collectedResponses,
+      collectedResults,
       traces
     );
     if (queueRes.paused) {
       return queueRes.output;
     }
-    return continueAgentLoop(ai, model, queueRes.nextContents, traces);
+    return continueAgentLoop(runtime, queueRes.nextMessages, traces);
   }
 
-  const nextContents: Content[] = [
-    ...contents,
-    {
-      role: 'user',
-      parts: collectedResponses,
-    },
+  const nextMessages: UnifiedMessage[] = [
+    ...messages,
+    { role: 'tool_results', results: collectedResults },
   ];
-  return continueAgentLoop(ai, model, nextContents, traces);
+  return continueAgentLoop(runtime, nextMessages, traces);
+}
+
+export async function testVaultApiConnection(params: {
+  provider: VaultProviderId;
+  providerLabel?: string;
+  apiFormat: ApiFormat;
+  endpointUrl: string;
+  modelName: string;
+  apiKey: string;
+  extraHeaders?: string;
+}): Promise<{ ok: true; latencyMs: number; reply: string; modelName: string }> {
+  const start = Date.now();
+  const preset = getProviderPreset(params.provider);
+
+  let apiKey = (params.apiKey || '').trim();
+  if (params.apiFormat === 'gemini' && (!apiKey || isDemoPlaceholderKey(apiKey))) {
+    const envKey =
+      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+        ? process.env.GEMINI_API_KEY
+        : '';
+    if (envKey) {
+      apiKey = envKey;
+    }
+  }
+
+  if (isDemoPlaceholderKey(apiKey)) {
+    throw new Error(
+      'Esta chave ainda está usando um token de demonstração. Cole sua API Key real para testar a conexão.'
+    );
+  }
+
+  if (!apiKey && params.provider !== 'custom') {
+    throw new Error('Informe a API Key / Token antes de testar.');
+  }
+
+  const runtime: AgentRuntimeConfig = {
+    apiFormat: params.apiFormat || preset.apiFormat,
+    provider: params.provider,
+    providerLabel: params.providerLabel || preset.name,
+    endpointUrl: (params.endpointUrl || preset.defaultEndpoint).trim(),
+    modelName: (params.modelName || preset.defaultModel).trim(),
+    apiKey,
+    maxOutputChars: 1200,
+    maxContextMessages: 2,
+    extraHeaders: parseExtraHeaders(params.extraHeaders),
+  };
+
+  const result = await callProviderModel(
+    runtime,
+    [{ role: 'user', text: 'Responda apenas: OK' }],
+    false
+  );
+
+  return {
+    ok: true,
+    latencyMs: Date.now() - start,
+    reply: result.text || 'OK',
+    modelName: runtime.modelName,
+  };
 }

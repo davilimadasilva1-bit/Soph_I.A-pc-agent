@@ -201,6 +201,47 @@ export function getActiveGeminiDeclarations(): FunctionDeclaration[] {
   });
 }
 
+function toJsonSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') {
+    return { type: 'object', properties: {} };
+  }
+  const obj = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'type' && typeof v === 'string') {
+      out[k] = v.toLowerCase();
+    } else if (k === 'properties' && v && typeof v === 'object') {
+      const props: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        props[pk] = toJsonSchema(pv);
+      }
+      out[k] = props;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function getActiveOpenAiTools() {
+  return getActiveGeminiDeclarations().map((decl) => ({
+    type: 'function' as const,
+    function: {
+      name: decl.name || '',
+      description: decl.description || '',
+      parameters: toJsonSchema(decl.parameters),
+    },
+  }));
+}
+
+export function getActiveAnthropicTools() {
+  return getActiveGeminiDeclarations().map((decl) => ({
+    name: decl.name || '',
+    description: decl.description || '',
+    input_schema: toJsonSchema(decl.parameters),
+  }));
+}
+
 export async function executeMcpTool(
   name: string,
   args: Record<string, unknown>,
