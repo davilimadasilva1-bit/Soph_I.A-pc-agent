@@ -161,8 +161,14 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updatedPolicy),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao salvar configurações.');
+      const rawText = await res.text();
+      let data: { policy?: PermissionPolicy; error?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+      } catch {
+        throw new Error(`Resposta inválida do servidor (HTTP ${res.status}).`);
+      }
+      if (!res.ok || !data.policy) throw new Error(data.error || 'Erro ao salvar configurações.');
       setPolicy(data.policy);
       setFeedback({
         type: 'ok',
@@ -170,8 +176,10 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
       });
       onPolicyUpdated();
       const auditRes = await fetch('/api/audit');
-      const auditData = await auditRes.json();
-      setAuditLogs(auditData.entries || []);
+      if (auditRes.ok) {
+        const auditData = await auditRes.json();
+        setAuditLogs(auditData.entries || []);
+      }
     } catch (err: unknown) {
       setFeedback({
         type: 'error',

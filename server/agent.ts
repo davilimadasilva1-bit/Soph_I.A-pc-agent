@@ -11,11 +11,11 @@ import { appendAuditLog, loadMcpServers, loadPolicy } from './storage.ts';
 import { getCapabilityDecision, isExtensionProtected, resolveTargetPath } from './policy.ts';
 import { readFileSafe } from './filesystem.ts';
 import {
-  TOOL_METADATA,
   executeMcpTool,
   getActiveAnthropicTools,
   getActiveGeminiDeclarations,
   getActiveOpenAiTools,
+  getToolMeta,
 } from './mcp.ts';
 import {
   getPrimaryApiKey,
@@ -35,6 +35,7 @@ export interface AgentRuntimeConfig {
   maxOutputChars: number;
   maxContextMessages: number;
   extraHeaders: Record<string, string>;
+  tokenSaver: boolean;
 }
 
 interface UnifiedToolCall {
@@ -116,7 +117,8 @@ function normalizeAnthropicEndpoint(url: string): string {
 
 function resolveRuntimeConfig(
   requestedApiKeyId?: string,
-  requestedModel?: string
+  requestedModel?: string,
+  tokenSaver = true
 ): AgentRuntimeConfig {
   const entry = requestedApiKeyId ? getVaultKeyById(requestedApiKeyId) : getPrimaryApiKey();
   const envGeminiKey =
@@ -161,6 +163,7 @@ function resolveRuntimeConfig(
       maxOutputChars: entry.maxOutputChars || 3500,
       maxContextMessages: entry.maxContextMessages || 14,
       extraHeaders: parseExtraHeaders(entry.extraHeaders),
+      tokenSaver,
     };
   }
 
@@ -185,6 +188,7 @@ function resolveRuntimeConfig(
     maxOutputChars: 3500,
     maxContextMessages: 14,
     extraHeaders: {},
+    tokenSaver,
   };
 }
 
@@ -209,42 +213,44 @@ function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
   const policy = loadPolicy();
   const mcpServers = loadMcpServers().filter((s) => s.enabled);
 
-  return [
-    'Você é a soph_I.A (grafada exatamente como soph_I.A), uma assistente técnica e agente autônoma de IA para gerenciamento de arquivos locais de PC, MCP e terminal CLI.',
-    'Identidade mandatória: Seu nome é unicamente soph_I.A. NUNCA se chame de Kerno ou de qualquer outro nome. Ao cumprimentar ou falar sobre si mesma, diga sempre que é a soph_I.A.',
-    'Responda sempre em Português (Brasil), de forma direta, precisa e clara.',
-    `Limite recomendado de resposta: no máximo ${runtime.maxOutputChars} caracteres.`,
-    `Escopo atual configurado: ${policy.scopeMode}.`,
-    `Pastas autorizadas: ${policy.allowedRoots.join(', ')}.`,
-    `Extensões protegidas: ${policy.protectedExtensions.join(', ')}.`,
-    `Lixeira segura ao apagar (softDeleteToTrash): ${policy.limits.softDeleteToTrash ? 'Ativada' : 'Desativada'}.`,
-    `Servidores MCP ativos: ${mcpServers.map((s) => s.name).join(', ') || 'Nenhum'}.`,
-    'Política de permissões atual:',
-    `- Listar e buscar arquivos: ${policy.capabilities.listAndFind}`,
-    `- Ler arquivos: ${policy.capabilities.readFile}`,
-    `- Criar e editar arquivos: ${policy.capabilities.createOrEditFile}`,
-    `- Apagar arquivos: ${policy.capabilities.deleteFile}`,
-    `- Executar comandos CLI: ${policy.capabilities.runCli}`,
-    'Regras obrigatórias:',
-    '1. Identifique-se sempre como soph_I.A.',
-    '2. Sempre use as ferramentas disponíveis para inspecionar pastas, localizar arquivos, ler conteúdo, editar ou apagar — nunca invente caminhos ou conteúdos que você não leu.',
-    '3. Antes de editar um arquivo existente, leia-o com read_file quando possível para garantir alterações precisas.',
-    '4. Se uma ferramenta retornar erro de permissão negada ou bloqueio de segurança, explique exatamente qual regra/limitação nas Configurações impediu a ação e não tente contorná-la.',
-    '5. Ao concluir uma tarefa, informe resumidamente os caminhos exatos modificados ou encontrados.',
-  ].join('\n');
+  // Static instructions first to maximize provider prompt caching across turns
+  const lines = [
+    'Você é a soph_I.A (grafada exatamente como soph_I.A), assistente técnica para arquivos locais de PC, MCP e CLI.',
+    'Identidade obrigatória: Seu nome é unicamente soph_I.A. NUNCA se chame de Kerno ou outro nome.',
+    'Responda em Português (Brasil), de forma direta, objetiva e precisa.',
+    'Regras:',
+    '1. Use as ferramentas disponíveis para inspecionar pastas, localizar, ler, editar ou apagar — nunca invente caminhos ou conteúdos.',
+    '2. Em arquivos grandes, use search_in_files ou read_file com startLine/endLine em vez de reler tudo.',
+    '3. Antes de editar um arquivo existente, leia apenas o trecho necessário quando possível.',
+    '4. Se uma ferramenta retornar erro de permissão ou segurança, explique a regra que impediu a ação.',
+    '5. Ao concluir, informe resumidamente os caminhos exatos modificados ou encontrados.',
+    ...(runtime.tokenSaver
+      ? ['6. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
+      : []),
+    '--- Estado atual ---',
+    `Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode} | Lixeira: ${policy.limits.softDeleteToTrash ? 'on' : 'off'}`,
+    `Pastas: ${policy.allowedRoots.join(', ')}`,
+    `Protegidas: ${policy.protectedExtensions.join(', ')}`,
+    `MCPs: ${mcpServers.map((s) => s.name).join(', ') || 'Nenhum'}`,
+    `Política: busca=${policy.capabilities.listAndFind}, leitura=${policy.capabilities.readFile}, edição=${policy.capabilities.createOrEditFile}, exclusão=${policy.capabilities.deleteFile}, cli=${policy.capabilities.runCli}`,
+  ];
+
+  return lines.join('\n');
 }
 
 function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
   const name = call.name || 'unknown_tool';
   const args = (call.args || {}) as Record<string, unknown>;
-  const meta = TOOL_METADATA[name] || {
+  const meta = getToolMeta(name) || {
     capabilityKey: 'runMcpTool',
     riskLevel: 'medium',
     serverId: 'custom',
   };
 
-  let target = String(args.path || args.command || args.trashId || args.query || '.');
-  let summary = `Executar ${name}`;
+  let target = String(args.path || args.command || args.target || args.url || args.trashId || args.query || '.');
+  let summary = meta.external
+    ? `Executar MCP externo (${meta.external.server.name}): ${meta.external.externalToolName}`
+    : `Executar ${name}`;
   let previewBefore: string | undefined;
   let previewAfter: string | undefined;
 
@@ -289,6 +295,17 @@ function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
     target = cmd;
   } else if (name === 'restore_trash_item') {
     summary = `Restaurar arquivo da lixeira (ID: ${String(args.trashId || '')})`;
+  } else if (name === 'desktop_open_target') {
+    target = String(args.target || '');
+    summary = `Abrir no Windows/Sistema: ${target}`;
+  } else if (name === 'desktop_windows_control') {
+    target = String(args.titleOrFilter || args.action || 'janela');
+    summary = `Automação Windows (${String(args.action || '')}): ${target}`;
+  } else if (name === 'desktop_clipboard') {
+    summary =
+      args.action === 'write'
+        ? `Gravar texto na Área de Transferência`
+        : `Ler Área de Transferência do PC`;
   }
 
   return {
@@ -365,6 +382,36 @@ function clampOutputText(text: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars)}\n\n...(resposta limitada a ${maxChars} caracteres pelas configurações da API)`;
 }
 
+function compactMessagesForCall(
+  runtime: AgentRuntimeConfig,
+  messages: UnifiedMessage[]
+): UnifiedMessage[] {
+  if (!runtime.tokenSaver) return messages;
+  const lastIdx = messages.length - 1;
+  return messages.map((m, idx) => {
+    // Keep the most recent tool_results intact; compact older tool outputs to save tokens across steps
+    if (m.role === 'tool_results' && idx < lastIdx) {
+      return {
+        role: 'tool_results',
+        results: m.results.map((r) => {
+          if (r.response.error) return r;
+          const serialized = JSON.stringify(r.response);
+          if (serialized.length <= 280) return r;
+          return {
+            callId: r.callId,
+            name: r.name,
+            response: {
+              compacted: true,
+              summary: summarizeResult(r.name, r.response.result),
+            },
+          };
+        }),
+      };
+    }
+    return m;
+  });
+}
+
 async function callProviderModel(
   runtime: AgentRuntimeConfig,
   messages: UnifiedMessage[],
@@ -376,10 +423,11 @@ async function callProviderModel(
 }> {
   const systemInstruction = buildSystemInstruction(runtime);
   const maxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
+  const effectiveMessages = compactMessagesForCall(runtime, messages);
 
   if (runtime.apiFormat === 'gemini') {
     const ai = createGeminiClient(runtime);
-    const contents: Content[] = messages.map((m) => {
+    const contents: Content[] = effectiveMessages.map((m) => {
       if (m.role === 'user') {
         return { role: 'user', parts: [{ text: m.text }] };
       }
@@ -404,15 +452,39 @@ async function callProviderModel(
     });
 
     const declarations = includeTools ? getActiveGeminiDeclarations() : [];
-    const response = await ai.models.generateContent({
-      model: runtime.modelName,
-      contents,
-      config: {
-        systemInstruction,
-        maxOutputTokens: maxTokens,
-        tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
-      },
-    });
+    const baseConfig = {
+      systemInstruction,
+      maxOutputTokens: maxTokens,
+      tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
+    };
+    const disableThinking =
+      runtime.tokenSaver && /2\.5-flash|flash-lite/i.test(runtime.modelName);
+
+    let response;
+    if (disableThinking) {
+      try {
+        response = await ai.models.generateContent({
+          model: runtime.modelName,
+          contents,
+          config: {
+            ...baseConfig,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        });
+      } catch {
+        response = await ai.models.generateContent({
+          model: runtime.modelName,
+          contents,
+          config: baseConfig,
+        });
+      }
+    } else {
+      response = await ai.models.generateContent({
+        model: runtime.modelName,
+        contents,
+        config: baseConfig,
+      });
+    }
 
     const modelContent = response.candidates?.[0]?.content;
     const rawCalls: FunctionCall[] = response.functionCalls || [];
@@ -433,7 +505,7 @@ async function callProviderModel(
     const endpoint = normalizeAnthropicEndpoint(runtime.endpointUrl);
     const apiMessages: Array<Record<string, unknown>> = [];
 
-    for (const m of messages) {
+    for (const m of effectiveMessages) {
       if (m.role === 'user') {
         apiMessages.push({ role: 'user', content: m.text });
       } else if (m.role === 'assistant_text') {
@@ -518,7 +590,7 @@ async function callProviderModel(
     { role: 'system', content: systemInstruction },
   ];
 
-  for (const m of messages) {
+  for (const m of effectiveMessages) {
     if (m.role === 'user') {
       apiMessages.push({ role: 'user', content: m.text });
     } else if (m.role === 'assistant_text') {
@@ -648,7 +720,7 @@ async function processToolQueue(
     const call = calls[i];
     const name = call.name || 'unknown_tool';
     const args = (call.args || {}) as Record<string, unknown>;
-    const meta = TOOL_METADATA[name];
+    const meta = getToolMeta(name);
 
     if (!meta) {
       const errResult = { error: `Ferramenta desconhecida: ${name}` };
@@ -756,7 +828,9 @@ async function processToolQueue(
     }
 
     try {
-      const result = await executeMcpTool(name, args, 'agent');
+      const result = await executeMcpTool(name, args, 'agent', {
+        compact: runtime.tokenSaver,
+      });
       collectedResults.push({ callId: call.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
@@ -796,6 +870,9 @@ function summarizeResult(toolName: string, result: unknown): string {
     return `${data.matches.length} resultado(s) encontrado(s)`;
   }
   if (toolName === 'read_file') {
+    if (data?.range && data?.totalLines) {
+      return `Arquivo lido (linhas ${data.range} de ${data.totalLines} · ${data?.size ?? 0} bytes)`;
+    }
     return `Arquivo lido (${data?.size ?? 0} bytes)`;
   }
   if (toolName === 'write_file') {
@@ -809,6 +886,32 @@ function summarizeResult(toolName: string, result: unknown): string {
   }
   if (toolName === 'run_cli_command') {
     return `CLI finalizado (exit ${data?.exitCode ?? 0})`;
+  }
+  if (toolName === 'desktop_system_info') {
+    return `PC: ${data?.platform ?? 'desktop'} · ${data?.freeRamGb ?? '?'} GB RAM livre`;
+  }
+  if (toolName === 'desktop_list_processes') {
+    return `${Array.isArray(data?.processes) ? data.processes.length : 0} processo(s) listado(s)`;
+  }
+  if (toolName === 'desktop_clipboard') {
+    return data?.action === 'write' ? 'Texto copiado para o Clipboard' : 'Clipboard lido';
+  }
+  if (toolName === 'desktop_open_target') {
+    return `Aberto: ${String(data?.target || '')}`;
+  }
+  if (toolName === 'desktop_windows_control') {
+    return Array.isArray(data?.windows)
+      ? `${data.windows.length} janela(s) listada(s)`
+      : 'Ação de janela/notificação concluída';
+  }
+  if (toolName === 'web_fetch_snapshot') {
+    return `Página lida: ${String(data?.title || data?.finalUrl || 'OK')}`;
+  }
+  if (toolName === 'web_extract_links') {
+    return `${Array.isArray(data?.links) ? data.links.length : 0} link(s) extraído(s)`;
+  }
+  if (toolName.startsWith('ext_')) {
+    return `MCP externo (${String(data?.server || '')}): ${String(data?.tool || toolName)}`;
   }
   return 'Concluído';
 }
@@ -861,17 +964,23 @@ async function continueAgentLoop(
 export async function runAgentChat(
   history: Array<{ role: 'user' | 'assistant'; text: string }>,
   requestedModel?: string,
-  requestedApiKeyId?: string
+  requestedApiKeyId?: string,
+  tokenSaver = true
 ): Promise<AgentTurnOutput> {
-  const runtime = resolveRuntimeConfig(requestedApiKeyId, requestedModel);
+  const runtime = resolveRuntimeConfig(requestedApiKeyId, requestedModel, tokenSaver);
   const filtered = history.filter((m) => m.text.trim().length > 0);
   const sliced = filtered.slice(-Math.max(1, runtime.maxContextMessages || 14));
 
-  const messages: UnifiedMessage[] = sliced.map((m) =>
-    m.role === 'assistant'
-      ? { role: 'assistant_text', text: m.text }
-      : { role: 'user', text: m.text }
-  );
+  const messages: UnifiedMessage[] = sliced.map((m, idx) => {
+    const keepFull = !tokenSaver || idx >= sliced.length - 4;
+    const text =
+      !keepFull && m.text.length > 450
+        ? `${m.text.slice(0, 450).trim()}\n...(resumido)`
+        : m.text;
+    return m.role === 'assistant'
+      ? { role: 'assistant_text', text }
+      : { role: 'user', text };
+  });
 
   const traces: AgentTraceStep[] = [];
   return continueAgentLoop(runtime, messages, traces);
@@ -912,7 +1021,9 @@ export async function resolvePendingApproval(
     });
   } else {
     try {
-      const result = await executeMcpTool(name, args, 'agent');
+      const result = await executeMcpTool(name, args, 'agent', {
+        compact: runtime.tokenSaver,
+      });
       collectedResults.push({ callId: currentCall.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
@@ -1000,6 +1111,7 @@ export async function testVaultApiConnection(params: {
     maxOutputChars: 1200,
     maxContextMessages: 2,
     extraHeaders: parseExtraHeaders(params.extraHeaders),
+    tokenSaver: true,
   };
 
   const result = await callProviderModel(

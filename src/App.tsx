@@ -6,7 +6,6 @@ import {
   Terminal,
   Shield,
   Key,
-  Package,
   Sun,
   Moon,
   Lock,
@@ -18,9 +17,8 @@ import { McpView } from './components/McpView';
 import { CliView } from './components/CliView';
 import { SettingsView } from './components/SettingsView';
 import { ApiKeysView } from './components/ApiKeysView';
-import { ExeBuildView } from './components/ExeBuildView';
 
-type TabId = 'agent' | 'files' | 'mcp' | 'cli' | 'settings' | 'apikeys' | 'exe';
+type TabId = 'agent' | 'files' | 'mcp' | 'cli' | 'settings' | 'apikeys';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Bot }> = [
   { id: 'agent', label: 'Assistente IA', icon: Bot },
@@ -29,7 +27,6 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Bot }> = [
   { id: 'cli', label: 'Terminal CLI', icon: Terminal },
   { id: 'apikeys', label: 'Chaves de API', icon: Key },
   { id: 'settings', label: 'Permissões', icon: Shield },
-  { id: 'exe', label: 'Compilar .EXE', icon: Package },
 ];
 
 export default function App() {
@@ -220,12 +217,6 @@ export default function App() {
           )}
           {activeTab === 'settings' && (
             <SettingsView onPolicyUpdated={loadStatus} />
-          )}
-          {activeTab === 'exe' && status && (
-            <ExeBuildView
-              providers={status.providers}
-              platform={status.platform}
-            />
           )}
           {!status && (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">

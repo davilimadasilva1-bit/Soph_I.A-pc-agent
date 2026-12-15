@@ -237,6 +237,72 @@ export function createDefaultMcpServers(): McpServerConfig[] {
         },
       ],
     },
+    {
+      id: 'sophia-desktop-os',
+      name: 'Windows & Desktop OS MCP',
+      description:
+        'Automação nativa Windows 10/11: info do PC, processos, área de transferência, abrir arquivos/URLs e controle de janelas/notificações.',
+      transport: 'builtin',
+      commandOrUrl: 'internal://sophia-desktop-os',
+      enabled: true,
+      builtin: true,
+      tools: [
+        {
+          name: 'desktop_system_info',
+          description: 'Lê hardware, OS, RAM livre e caminhos padrão (Desktop, Documentos, Downloads).',
+          capabilityKey: 'listAndFind',
+          riskLevel: 'low',
+        },
+        {
+          name: 'desktop_list_processes',
+          description: 'Lista os processos em execução no PC com uso de memória.',
+          capabilityKey: 'listAndFind',
+          riskLevel: 'low',
+        },
+        {
+          name: 'desktop_clipboard',
+          description: 'Lê ou grava texto na área de transferência do PC.',
+          capabilityKey: 'createOrEditFile',
+          riskLevel: 'medium',
+        },
+        {
+          name: 'desktop_open_target',
+          description: 'Abre um arquivo, pasta ou URL no aplicativo padrão do sistema.',
+          capabilityKey: 'runCli',
+          riskLevel: 'high',
+        },
+        {
+          name: 'desktop_windows_control',
+          description: 'Lista janelas abertas, foca uma janela no Windows 10/11 ou envia notificação.',
+          capabilityKey: 'runCli',
+          riskLevel: 'high',
+        },
+      ],
+    },
+    {
+      id: 'sophia-web-browser',
+      name: 'Navegador Leve Web MCP',
+      description:
+        'Navegação web econômica via snapshots de texto e links estruturados (sem screenshots pesados).',
+      transport: 'builtin',
+      commandOrUrl: 'internal://sophia-web-browser',
+      enabled: true,
+      builtin: true,
+      tools: [
+        {
+          name: 'web_fetch_snapshot',
+          description: 'Abre uma URL pública e extrai título, texto limpo e links principais.',
+          capabilityKey: 'runMcpTool',
+          riskLevel: 'low',
+        },
+        {
+          name: 'web_extract_links',
+          description: 'Extrai e filtra apenas os links de uma página web.',
+          capabilityKey: 'runMcpTool',
+          riskLevel: 'low',
+        },
+      ],
+    },
   ];
 }
 
@@ -286,7 +352,16 @@ export function savePolicy(policy: PermissionPolicy): PermissionPolicy {
 
 export function loadMcpServers(): McpServerConfig[] {
   ensureInitialized();
-  return readJson<McpServerConfig[]>(MCP_FILE, createDefaultMcpServers());
+  const defaults = createDefaultMcpServers();
+  const saved = readJson<McpServerConfig[]>(MCP_FILE, defaults);
+  const existingIds = new Set(saved.map((s) => s.id));
+  const missingBuiltins = defaults.filter((d) => !existingIds.has(d.id));
+  if (missingBuiltins.length > 0) {
+    const merged = [...saved, ...missingBuiltins];
+    writeJson(MCP_FILE, merged);
+    return merged;
+  }
+  return saved;
 }
 
 export function saveMcpServers(servers: McpServerConfig[]): McpServerConfig[] {

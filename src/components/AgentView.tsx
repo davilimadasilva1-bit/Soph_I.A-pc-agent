@@ -10,6 +10,7 @@ import {
   Cpu,
   RotateCcw,
   Key,
+  Zap,
 } from 'lucide-react';
 import type { ChatMessage, ProviderStatus, PermissionPolicy, SystemStatus } from '../types';
 
@@ -35,6 +36,14 @@ export function AgentView({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [selectedKeyId, setSelectedKeyId] = useState<string>('');
+  const [tokenSaver, setTokenSaver] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('sophia_token_saver');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [loading, setLoading] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
@@ -82,6 +91,7 @@ export function AgentView({
           history: historyPayload,
           apiKeyId: effectiveKey?.id,
           model: effectiveKey?.modelName,
+          tokenSaver,
         }),
       });
 
@@ -256,6 +266,28 @@ export function AgentView({
               <option value="">Google Gemini · gemini-4-hydrogen</option>
             )}
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !tokenSaver;
+              setTokenSaver(next);
+              try {
+                localStorage.setItem('sophia_token_saver', String(next));
+              } catch {
+                // ignore
+              }
+            }}
+            title="Leitura fatiada por linhas, compactação de resultados antigos, filtro dinâmico de ferramentas e economia de raciocínio"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              tokenSaver
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5" />
+            <span>Economia: {tokenSaver ? 'Ativa' : 'Off'}</span>
+          </button>
 
           <button
             type="button"

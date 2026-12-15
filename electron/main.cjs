@@ -1,4 +1,15 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Tray,
+  Menu,
+  globalShortcut,
+  Notification,
+  nativeImage,
+  shell,
+} = require('electron');
 const { spawn } = require('child_process');
 const http = require('http');
 const net = require('net');
@@ -6,6 +17,7 @@ const path = require('path');
 const fs = require('fs');
 
 let mainWindow = null;
+let tray = null;
 let serverProcess = null;
 let serverPort = 34890;
 
@@ -144,6 +156,64 @@ function createWindow() {
   });
 }
 
+function toggleOrFocusWindow() {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
+}
+
+function setupDesktopTrayAndShortcut() {
+  try {
+    const appRoot = app.isPackaged ? app.getAppPath() : path.resolve(__dirname, '..');
+    const iconCandidates = [
+      path.join(appRoot, 'build', 'icon.ico'),
+      path.join(appRoot, 'src', 'assets', 'images', 'sophia_app_icon_1797185865132.jpg'),
+    ];
+    let iconImg = nativeImage.createEmpty();
+    for (const candidate of iconCandidates) {
+      if (fs.existsSync(candidate)) {
+        const img = nativeImage.createFromPath(candidate);
+        if (!img.isEmpty()) {
+          iconImg = img;
+          break;
+        }
+      }
+    }
+    tray = new Tray(iconImg);
+    tray.setToolTip('soph_I.A — Assistente Desktop (Ctrl+Shift+Space)');
+    const menu = Menu.buildFromTemplate([
+      { label: 'Abrir soph_I.A', click: () => toggleOrFocusWindow() },
+      { label: 'Ocultar janela', click: () => mainWindow?.hide() },
+      { type: 'separator' },
+      { label: 'Sair', click: () => app.quit() },
+    ]);
+    tray.setContextMenu(menu);
+    tray.on('click', () => toggleOrFocusWindow());
+  } catch (err) {
+    console.warn('Tray setup skipped:', err instanceof Error ? err.message : err);
+  }
+
+  try {
+    globalShortcut.register('CommandOrControl+Shift+Space', () => {
+      if (mainWindow && mainWindow.isVisible() && mainWindow.isFocused()) {
+        mainWindow.hide();
+      } else {
+        toggleOrFocusWindow();
+      }
+    });
+  } catch (err) {
+    console.warn('Global shortcut skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
 ipcMain.handle('kerno:pick-folder', async () => {
   if (!mainWindow) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -156,10 +226,36 @@ ipcMain.handle('kerno:pick-folder', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('sophia:notify', async (_event, payload) => {
+  try {
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title: String(payload?.title || 'soph_I.A'),
+        body: String(payload?.body || ''),
+      });
+      n.show();
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+});
+
+ipcMain.handle('sophia:open-external', async (_event, url) => {
+  const clean = String(url || '').trim();
+  if (/^https?:\/\//i.test(clean)) {
+    await shell.openExternal(clean);
+    return true;
+  }
+  return false;
+});
+
 app.whenReady().then(async () => {
   try {
     await startBackendServer();
     createWindow();
+    setupDesktopTrayAndShortcut();
   } catch (err) {
     console.error(err);
     dialog.showErrorBox(
@@ -167,6 +263,18 @@ app.whenReady().then(async () => {
       err instanceof Error ? err.message : String(err)
     );
     app.quit();
+  }
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
+  if (tray) {
+    tray.destroy();
+    tray = null;
   }
 });
 

@@ -16,6 +16,7 @@ import {
   DEFAULT_WORKSPACE_ROOT,
   appendAuditLog,
   clearAuditLogs,
+  createDefaultPolicy,
   ensureInitialized,
   loadAuditLogs,
   loadMcpServers,
@@ -44,6 +45,11 @@ import {
 import { executeCliCommandSafe } from './server/cli.ts';
 import { resolvePendingApproval, runAgentChat, testVaultApiConnection } from './server/agent.ts';
 import { getCapabilityDecision } from './server/policy.ts';
+import {
+  disconnectAllExternalMcpServers,
+  disconnectExternalMcpServer,
+  syncExternalMcpServer,
+} from './server/mcpClient.ts';
 
 ensureInitialized();
 
@@ -152,6 +158,101 @@ app.get('/api/status', (_req: Request, res: Response) => {
       auditEvents: audit.length,
     },
   });
+});
+
+// Settings & Permission Policy APIs
+app.get('/api/settings', (_req: Request, res: Response) => {
+  res.json({
+    policy: loadPolicy(),
+    defaultWorkspaceRoot: DEFAULT_WORKSPACE_ROOT,
+  });
+});
+
+app.put('/api/settings', (req: Request, res: Response) => {
+  try {
+    const incoming = (req.body || {}) as Partial<PermissionPolicy>;
+    const current = loadPolicy();
+    const defaults = createDefaultPolicy();
+
+    const scopeMode =
+      incoming.scopeMode === 'sandbox' ||
+      incoming.scopeMode === 'custom' ||
+      incoming.scopeMode === 'full_pc'
+        ? incoming.scopeMode
+        : current.scopeMode;
+
+    const allowedRoots =
+      Array.isArray(incoming.allowedRoots) && incoming.allowedRoots.length > 0
+        ? incoming.allowedRoots.map((r) => String(r).trim()).filter(Boolean)
+        : current.allowedRoots.length > 0
+          ? current.allowedRoots
+          : [DEFAULT_WORKSPACE_ROOT];
+
+    const blockedPaths = Array.isArray(incoming.blockedPaths)
+      ? incoming.blockedPaths.map((p) => String(p).trim()).filter(Boolean)
+      : current.blockedPaths;
+
+    const protectedExtensions = Array.isArray(incoming.protectedExtensions)
+      ? incoming.protectedExtensions.map((ext) => String(ext).trim()).filter(Boolean)
+      : current.protectedExtensions;
+
+    const nextPolicy: PermissionPolicy = {
+      scopeMode,
+      allowedRoots: allowedRoots.length > 0 ? allowedRoots : [DEFAULT_WORKSPACE_ROOT],
+      blockedPaths,
+      protectedExtensions,
+      capabilities: {
+        ...defaults.capabilities,
+        ...current.capabilities,
+        ...(incoming.capabilities || {}),
+      },
+      limits: {
+        ...defaults.limits,
+        ...current.limits,
+        ...(incoming.limits || {}),
+        maxFileSizeKb: Math.max(
+          16,
+          Number(incoming.limits?.maxFileSizeKb ?? current.limits.maxFileSizeKb) || 1024
+        ),
+        maxBatchDelete: Math.max(
+          1,
+          Number(incoming.limits?.maxBatchDelete ?? current.limits.maxBatchDelete) || 5
+        ),
+        cliTimeoutMs: Math.max(
+          1000,
+          Number(incoming.limits?.cliTimeoutMs ?? current.limits.cliTimeoutMs) || 8000
+        ),
+        cliMode:
+          incoming.limits?.cliMode === 'allowlist' || incoming.limits?.cliMode === 'blocklist'
+            ? incoming.limits.cliMode
+            : current.limits.cliMode,
+        cliAllowlist: Array.isArray(incoming.limits?.cliAllowlist)
+          ? incoming.limits.cliAllowlist.map((c) => String(c).trim()).filter(Boolean)
+          : current.limits.cliAllowlist,
+        cliBlocklist: Array.isArray(incoming.limits?.cliBlocklist)
+          ? incoming.limits.cliBlocklist.map((c) => String(c).trim()).filter(Boolean)
+          : current.limits.cliBlocklist,
+        softDeleteToTrash:
+          typeof incoming.limits?.softDeleteToTrash === 'boolean'
+            ? incoming.limits.softDeleteToTrash
+            : current.limits.softDeleteToTrash,
+      },
+    };
+
+    const saved = savePolicy(nextPolicy);
+    appendAuditLog({
+      actor: 'user',
+      action: 'update_policy',
+      target: `Escopo: ${saved.scopeMode}`,
+      status: 'allowed',
+      detail: `Edição=${saved.capabilities.createOrEditFile}, Exclusão=${saved.capabilities.deleteFile}, CLI=${saved.capabilities.runCli}`,
+    });
+    res.json({ ok: true, policy: saved });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao salvar configurações de permissão.',
+    });
+  }
 });
 
 // Filesystem APIs
@@ -384,12 +485,53 @@ app.post('/api/mcp', (req: Request, res: Response) => {
     status: 'allowed',
     detail: `${created.transport}: ${created.commandOrUrl}`,
   });
-  res.json({ servers: updated });
+  res.json({ created, servers: updated });
 });
 
-app.patch('/api/mcp/:id', (req: Request, res: Response) => {
+app.post('/api/mcp/:id/sync', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const servers = loadMcpServers();
+  const target = servers.find((s: McpServerConfig) => s.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Servidor MCP não encontrado.' });
+    return;
+  }
+  if (target.builtin) {
+    res.json({ ok: true, server: target, servers });
+    return;
+  }
+
+  try {
+    const tools = await syncExternalMcpServer(target);
+    const updatedServer: McpServerConfig = {
+      ...target,
+      tools,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: undefined,
+    };
+    const updated = saveMcpServers(
+      servers.map((s: McpServerConfig) => (s.id === id ? updatedServer : s))
+    );
+    res.json({ ok: true, server: updatedServer, servers: updated });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Falha ao conectar ao servidor MCP externo.';
+    const updatedServer: McpServerConfig = {
+      ...target,
+      lastError: msg,
+    };
+    const updated = saveMcpServers(
+      servers.map((s: McpServerConfig) => (s.id === id ? updatedServer : s))
+    );
+    res.status(400).json({ ok: false, error: msg, server: updatedServer, servers: updated });
+  }
+});
+
+app.patch('/api/mcp/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
   const { enabled } = req.body as { enabled?: boolean };
+  if (!enabled) {
+    await disconnectExternalMcpServer(id);
+  }
   const servers = loadMcpServers();
   const updated = servers.map((s: McpServerConfig) =>
     s.id === id ? { ...s, enabled: Boolean(enabled) } : s
@@ -398,7 +540,7 @@ app.patch('/api/mcp/:id', (req: Request, res: Response) => {
   res.json({ servers: updated });
 });
 
-app.delete('/api/mcp/:id', (req: Request, res: Response) => {
+app.delete('/api/mcp/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
   const servers = loadMcpServers();
   const target = servers.find((s: McpServerConfig) => s.id === id);
@@ -410,6 +552,7 @@ app.delete('/api/mcp/:id', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Servidores nativos podem ser desativados, mas não removidos.' });
     return;
   }
+  await disconnectExternalMcpServer(id);
   const updated = saveMcpServers(servers.filter((s: McpServerConfig) => s.id !== id));
   res.json({ servers: updated });
 });
@@ -427,16 +570,17 @@ app.delete('/api/audit', (_req: Request, res: Response) => {
 // Multi-provider Agent APIs
 app.post('/api/agent/chat', async (req: Request, res: Response) => {
   try {
-    const { history, model, apiKeyId } = req.body as {
+    const { history, model, apiKeyId, tokenSaver } = req.body as {
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       model?: string;
       apiKeyId?: string;
+      tokenSaver?: boolean;
     };
     if (!Array.isArray(history) || history.length === 0) {
       res.status(400).json({ error: 'Histórico de mensagens inválido.' });
       return;
     }
-    const output = await runAgentChat(history, model, apiKeyId);
+    const output = await runAgentChat(history, model, apiKeyId, tokenSaver !== false);
     res.json(output);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
@@ -460,6 +604,11 @@ app.post('/api/agent/approve', async (req: Request, res: Response) => {
     const message = err instanceof Error ? err.message : 'Erro ao processar aprovação.';
     res.status(500).json({ error: message });
   }
+});
+
+// Ensure unknown /api/* routes always return JSON instead of HTML fallback
+app.all('/api/*', (req: Request, res: Response) => {
+  res.status(404).json({ error: `Rota da API não encontrada: ${req.method} ${req.path}` });
 });
 
 async function startServer(): Promise<void> {
@@ -491,4 +640,12 @@ async function startServer(): Promise<void> {
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
   process.exit(1);
+});
+
+process.on('SIGINT', () => {
+  void disconnectAllExternalMcpServers().finally(() => process.exit(0));
+});
+
+process.on('SIGTERM', () => {
+  void disconnectAllExternalMcpServers().finally(() => process.exit(0));
 });

@@ -59,9 +59,11 @@ export interface TrashItem {
 
 export interface McpToolSpec {
   name: string;
+  externalName?: string;
   description: string;
   capabilityKey: CapabilityKey;
   riskLevel: RiskLevel;
+  inputSchema?: Record<string, unknown>;
 }
 
 export interface McpServerConfig {
@@ -73,7 +75,52 @@ export interface McpServerConfig {
   enabled: boolean;
   builtin: boolean;
   tools: McpToolSpec[];
+  lastSyncedAt?: string;
+  lastError?: string;
 }
+
+export interface McpCatalogPreset {
+  id: string;
+  name: string;
+  repo: string;
+  transport: 'stdio' | 'http';
+  commandOrUrl: string;
+  description: string;
+  requirementHint: string;
+}
+
+export const MCP_CATALOG_PRESETS: McpCatalogPreset[] = [
+  {
+    id: 'preset-windows-mcp',
+    name: 'Windows-MCP (CursorTouch)',
+    repo: 'CursorTouch/Windows-MCP',
+    transport: 'stdio',
+    commandOrUrl: 'uvx windows-mcp',
+    description:
+      'Automação nativa completa no Windows 10/11 via árvore de acessibilidade (janelas, cliques, atalhos e apps).',
+    requirementHint: 'Requer Python + uv (uvx) no Windows',
+  },
+  {
+    id: 'preset-playwright-mcp',
+    name: 'Playwright MCP (Microsoft)',
+    repo: 'microsoft/playwright-mcp',
+    transport: 'stdio',
+    commandOrUrl: 'npx -y @playwright/mcp@latest',
+    description:
+      'Automação de navegador leve com snapshots de acessibilidade (sem prints pesados), cliques e formulários.',
+    requirementHint: 'Requer Node.js / npx instalado no PC',
+  },
+  {
+    id: 'preset-markitdown-mcp',
+    name: 'MarkItDown MCP (Microsoft)',
+    repo: 'microsoft/markitdown',
+    transport: 'stdio',
+    commandOrUrl: 'uvx markitdown-mcp',
+    description:
+      'Converte PDF, Word (.docx), Excel (.xlsx), PPTX e imagens em Markdown enxuto para economizar tokens.',
+    requirementHint: 'Requer Python + uv (uvx) no PC',
+  },
+];
 
 export interface AuditEntry {
   id: string;

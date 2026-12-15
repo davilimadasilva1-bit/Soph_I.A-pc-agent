@@ -100,12 +100,19 @@ export function listDirectory(dirPath: string): {
   };
 }
 
-export function readFileSafe(filePath: string): {
+export function readFileSafe(
+  filePath: string,
+  options?: { startLine?: number; endLine?: number; maxLines?: number }
+): {
   path: string;
   relativePath: string;
   size: number;
   content: string;
   isProtected: boolean;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
 } {
   const policy = loadPolicy();
   const check = resolveTargetPath(filePath, policy);
@@ -129,13 +136,51 @@ export function readFileSafe(filePath: string): {
     );
   }
 
-  const content = fs.readFileSync(check.resolvedPath, 'utf-8');
+  const rawContent = fs.readFileSync(check.resolvedPath, 'utf-8');
+  const lines = rawContent.split(/\r?\n/);
+  const totalLines = lines.length;
+
+  const hasRangeOptions =
+    options &&
+    (typeof options.startLine === 'number' ||
+      typeof options.endLine === 'number' ||
+      typeof options.maxLines === 'number');
+
+  if (!hasRangeOptions) {
+    return {
+      path: check.resolvedPath,
+      relativePath: toRelative(check.resolvedPath, check.matchedRoot),
+      size: stat.size,
+      content: rawContent,
+      isProtected: isExtensionProtected(check.resolvedPath, policy),
+      totalLines,
+      startLine: 1,
+      endLine: totalLines,
+      truncated: false,
+    };
+  }
+
+  const startLine = Math.max(1, Math.min(totalLines, Math.floor(options.startLine || 1)));
+  const maxWindow = Math.max(10, Math.min(400, Math.floor(options.maxLines || 150)));
+  const requestedEnd =
+    typeof options.endLine === 'number' && Number.isFinite(options.endLine)
+      ? Math.floor(options.endLine)
+      : startLine + maxWindow - 1;
+  const endLine = Math.max(startLine, Math.min(totalLines, requestedEnd, startLine + 400 - 1));
+
+  const slicedContent = lines.slice(startLine - 1, endLine).join('\n');
+  const truncated = startLine > 1 || endLine < totalLines;
+
   return {
     path: check.resolvedPath,
     relativePath: toRelative(check.resolvedPath, check.matchedRoot),
     size: stat.size,
-    content,
+    content: slicedContent,
     isProtected: isExtensionProtected(check.resolvedPath, policy),
+    totalLines,
+    startLine,
+    endLine,
+    truncated,
   };
 }
 
@@ -347,7 +392,8 @@ export function restoreTrashItem(trashId: string, actor: 'user' | 'agent'): Tras
 export function searchFilesSafe(
   query: string,
   mode: 'name' | 'content',
-  baseDir?: string
+  baseDir?: string,
+  maxResultsLimit = 60
 ): SearchMatch[] {
   const policy = loadPolicy();
   const q = (query || '').trim().toLowerCase();
@@ -358,7 +404,7 @@ export function searchFilesSafe(
     : policy.allowedRoots.map((r) => resolveTargetPath(r, policy));
 
   const results: SearchMatch[] = [];
-  const maxResults = 60;
+  const maxResults = Math.max(1, Math.min(100, Math.floor(maxResultsLimit || 60)));
 
   function scanDir(dir: string, root: string, depth: number) {
     if (depth > 8 || results.length >= maxResults) return;
