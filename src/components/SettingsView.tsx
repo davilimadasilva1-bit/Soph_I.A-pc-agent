@@ -100,10 +100,6 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
   const [defaultRoot, setDefaultRoot] = useState('pc-workspace');
   const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
   const [newRoot, setNewRoot] = useState('');
-  const [newBlockedPath, setNewBlockedPath] = useState('');
-  const [newProtectedExt, setNewProtectedExt] = useState('');
-  const [cliAllowText, setCliAllowText] = useState('ls, dir, pwd, node, npm');
-  const [cliBlockText, setCliBlockText] = useState('rm, del, format');
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: 'ok' | 'error';
@@ -121,8 +117,6 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
         const p: PermissionPolicy = settingsData.policy || DEFAULT_FALLBACK_POLICY;
         setPolicy(p);
         setDefaultRoot(settingsData.defaultWorkspaceRoot || 'pc-workspace');
-        setCliAllowText((p.limits?.cliAllowlist || []).join(', '));
-        setCliBlockText((p.limits?.cliBlocklist || []).join(', '));
       }
       if (auditRes.ok) {
         const auditData = await auditRes.json();
@@ -142,24 +136,10 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
     setSaving(true);
     setFeedback(null);
     try {
-      const updatedPolicy: PermissionPolicy = {
-        ...policy,
-        limits: {
-          ...policy.limits,
-          cliAllowlist: cliAllowText
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          cliBlocklist: cliBlockText
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-      };
       const res = await fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedPolicy),
+        body: JSON.stringify(policy),
       });
       const rawText = await res.text();
       let data: { policy?: PermissionPolicy; error?: string } = {};
@@ -276,7 +256,7 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              Permissões, Controle e Limitações
+              Permissões e Controle
             </h2>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
               Defina exatamente o que a soph_I.A pode fazer sozinha, o que exige sua confirmação e o que é bloqueado.
@@ -347,14 +327,31 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
                 {
                   id: 'full_pc',
                   label: 'Controle Total do PC',
-                  desc: 'Permite navegar por qualquer pasta (mantendo caminhos de sistema bloqueados).',
+                  desc: 'Permite tudo no PC: qualquer pasta, arquivo, extensão e comando CLI.',
                 },
               ] as Array<{ id: AccessScopeMode; label: string; desc: string }>
             ).map((opt) => (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setPolicy({ ...policy, scopeMode: opt.id })}
+                onClick={() => {
+                  if (opt.id === 'full_pc') {
+                    setPolicy({
+                      ...policy,
+                      scopeMode: 'full_pc',
+                      capabilities: {
+                        listAndFind: 'allow',
+                        readFile: 'allow',
+                        createOrEditFile: 'allow',
+                        deleteFile: 'allow',
+                        runCli: 'allow',
+                        runMcpTool: 'allow',
+                      },
+                    });
+                  } else {
+                    setPolicy({ ...policy, scopeMode: opt.id });
+                  }
+                }}
                 className={`rounded-xl border p-4 text-left transition-colors ${
                   policy.scopeMode === opt.id
                     ? 'border-blue-600 bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/30'
@@ -375,7 +372,7 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
             <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>
-                Modo Controle Total ativo: recomendamos manter &quot;Apagar arquivos&quot; e &quot;CLI&quot; definidos como &quot;Confirmar antes&quot; para evitar exclusões acidentais fora do workspace.
+                Modo Controle Total ativo: todas as pastas, arquivos, extensões, exclusões e comandos CLI estão permitidos sem bloqueios.
               </span>
             </div>
           )}
@@ -507,230 +504,6 @@ export function SettingsView({ onPolicyUpdated }: SettingsViewProps) {
                 </div>
               );
             })}
-          </div>
-        </section>
-
-        {/* Limits & Safety Guardrails */}
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111723]">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Limitações, Proteções e Regras CLI
-          </h3>
-
-          <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-              <div>
-                <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                  Lixeira segura ao apagar
-                </div>
-                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Move arquivos apagados para uma pasta recuperável em vez de destruir.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={policy.limits?.softDeleteToTrash ?? true}
-                onChange={(e) =>
-                  setPolicy({
-                    ...policy,
-                    limits: {
-                      ...policy.limits,
-                      softDeleteToTrash: e.target.checked,
-                    },
-                  })
-                }
-                className="h-4 w-4 accent-blue-600"
-              />
-            </div>
-
-            <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
-              <label className="block text-xs font-medium text-slate-900 dark:text-slate-100">
-                Tamanho máximo por arquivo (KB)
-              </label>
-              <input
-                type="number"
-                min={64}
-                max={20480}
-                value={policy.limits?.maxFileSizeKb || 1024}
-                onChange={(e) =>
-                  setPolicy({
-                    ...policy,
-                    limits: {
-                      ...policy.limits,
-                      maxFileSizeKb: Number(e.target.value) || 1024,
-                    },
-                  })
-                }
-                className="mt-2 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-900 tabular-nums dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
-              />
-            </div>
-
-            <div className="md:col-span-2">
-              <div className="mb-2 flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Modo de filtragem do Terminal CLI
-                </label>
-                <div className="flex items-center rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPolicy({
-                        ...policy,
-                        limits: { ...policy.limits, cliMode: 'blocklist' },
-                      })
-                    }
-                    className={`rounded-md px-3 py-1 text-xs font-medium ${
-                      policy.limits?.cliMode === 'blocklist'
-                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-100'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    Bloquear perigosos
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPolicy({
-                        ...policy,
-                        limits: { ...policy.limits, cliMode: 'allowlist' },
-                      })
-                    }
-                    className={`rounded-md px-3 py-1 text-xs font-medium ${
-                      policy.limits?.cliMode === 'allowlist'
-                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-100'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    Somente permitidos (Estrito)
-                  </button>
-                </div>
-              </div>
-
-              {policy.limits?.cliMode === 'allowlist' ? (
-                <div>
-                  <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
-                    Comandos CLI permitidos (separados por vírgula)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={cliAllowText}
-                    onChange={(e) => setCliAllowText(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
-                  />
-                </div>
-              ) : (
-                <div>
-                  <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
-                    Comandos CLI bloqueados (separados por vírgula)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={cliBlockText}
-                    onChange={(e) => setCliBlockText(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Protected extensions */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Extensões protegidas (somente leitura)
-              </label>
-              <div className="flex flex-wrap gap-1.5 mb-2">
-                {(policy.protectedExtensions || []).map((ext) => (
-                  <button
-                    key={ext}
-                    type="button"
-                    onClick={() =>
-                      setPolicy({
-                        ...policy,
-                        protectedExtensions: policy.protectedExtensions.filter(
-                          (e) => e !== ext
-                        ),
-                      })
-                    }
-                    className="rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-700 hover:border-red-400 hover:text-red-600 dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-300"
-                    title="Clique para remover proteção"
-                  >
-                    {ext} ×
-                  </button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={newProtectedExt}
-                  onChange={(e) => setNewProtectedExt(e.target.value)}
-                  placeholder="ex: .db"
-                  className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const ext = newProtectedExt.trim();
-                    if (!ext || policy.protectedExtensions.includes(ext)) return;
-                    setPolicy({
-                      ...policy,
-                      protectedExtensions: [...policy.protectedExtensions, ext],
-                    });
-                    setNewProtectedExt('');
-                  }}
-                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
-                >
-                  Adicionar
-                </button>
-              </div>
-            </div>
-
-            {/* Blocked paths */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Caminhos e pastas sempre bloqueados
-              </label>
-              <div className="flex flex-wrap gap-1.5 mb-2">
-                {(policy.blockedPaths || []).map((bp) => (
-                  <button
-                    key={bp}
-                    type="button"
-                    onClick={() =>
-                      setPolicy({
-                        ...policy,
-                        blockedPaths: policy.blockedPaths.filter((x) => x !== bp),
-                      })
-                    }
-                    className="rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-700 hover:border-red-400 hover:text-red-600 dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-300"
-                    title="Clique para remover"
-                  >
-                    {bp} ×
-                  </button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={newBlockedPath}
-                  onChange={(e) => setNewBlockedPath(e.target.value)}
-                  placeholder="ex: C:\\Windows\\System32"
-                  className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const bp = newBlockedPath.trim();
-                    if (!bp || policy.blockedPaths.includes(bp)) return;
-                    setPolicy({
-                      ...policy,
-                      blockedPaths: [...policy.blockedPaths, bp],
-                    });
-                    setNewBlockedPath('');
-                  }}
-                  className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
-                >
-                  Adicionar
-                </button>
-              </div>
-            </div>
           </div>
         </section>
 

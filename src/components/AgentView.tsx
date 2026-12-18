@@ -7,35 +7,28 @@ import {
   Wrench,
   ChevronDown,
   ChevronRight,
-  Cpu,
-  RotateCcw,
-  Key,
   Zap,
 } from 'lucide-react';
-import type { ChatMessage, ProviderStatus, PermissionPolicy, SystemStatus } from '../types';
+import type { ChatMessage, ProviderStatus, SystemStatus } from '../types';
 
 interface AgentViewProps {
   providers: ProviderStatus[];
-  policy: PermissionPolicy;
   primaryKey?: SystemStatus['primaryKey'];
   vaultKeys?: SystemStatus['vaultKeys'];
+  messages: ChatMessage[];
+  onMessagesChange: (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => void;
   onWorkspaceMutated: () => void;
-  onOpenSettings: () => void;
-  onOpenApiKeys?: () => void;
 }
 
 export function AgentView({
   providers,
-  policy,
   primaryKey,
   vaultKeys = [],
+  messages,
+  onMessagesChange,
   onWorkspaceMutated,
-  onOpenSettings,
-  onOpenApiKeys,
 }: AgentViewProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [selectedKeyId, setSelectedKeyId] = useState<string>('');
   const [tokenSaver, setTokenSaver] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('sophia_token_saver');
@@ -53,11 +46,7 @@ export function AgentView({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, loading]);
 
-  const effectiveKey =
-    vaultKeys.find((k) => k.id === selectedKeyId) ||
-    primaryKey ||
-    vaultKeys[0] ||
-    null;
+  const effectiveKey = primaryKey || vaultKeys[0] || null;
 
   const anyApiReady =
     Boolean(effectiveKey?.hasKey || effectiveKey?.provider === 'custom') ||
@@ -75,7 +64,7 @@ export function AgentView({
     };
 
     const nextMessages = [...messages, userMsg];
-    setMessages(nextMessages);
+    onMessagesChange(nextMessages);
     setInput('');
     setLoading(true);
 
@@ -113,11 +102,11 @@ export function AgentView({
         pendingApproval: data.pendingApproval,
       };
 
-      setMessages((prev) => [...prev, assistantMsg]);
+      onMessagesChange((prev) => [...prev, assistantMsg]);
       onWorkspaceMutated();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro desconhecido.';
-      setMessages((prev) => [
+      onMessagesChange((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
@@ -149,7 +138,7 @@ export function AgentView({
         throw new Error(data.error || 'Erro ao processar decisão.');
       }
 
-      setMessages((prev) =>
+      onMessagesChange((prev) =>
         prev.map((m) => {
           if (m.id !== messageId) return m;
           return {
@@ -166,7 +155,7 @@ export function AgentView({
       onWorkspaceMutated();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro ao confirmar operação.';
-      setMessages((prev) => [
+      onMessagesChange((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
@@ -193,111 +182,31 @@ export function AgentView({
     return map[key] || key;
   }
 
-  function formatPolicyState(val: string): string {
-    if (val === 'allow') return 'Permitido';
-    if (val === 'ask') return 'Confirmar';
-    return 'Bloqueado';
-  }
-
   return (
     <div className="flex h-full flex-col">
-      {/* Sub-header toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-3 dark:border-slate-800">
-        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-          {effectiveKey && (
-            <button
-              type="button"
-              onClick={onOpenApiKeys}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-              title="Clique para editar chaves, modelos e limites"
-            >
-              <Key className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-              <span>{effectiveKey.isPrimary ? 'API Ativa:' : 'API:'} {effectiveKey.keyName}</span>
-              <span className="text-emerald-600/80 dark:text-emerald-400/80 font-normal">
-                ({effectiveKey.providerLabel})
-              </span>
-            </button>
-          )}
-          <span className="font-medium text-slate-900 dark:text-slate-200">
-            Política
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Edição: {formatPolicyState(policy.capabilities.createOrEditFile)}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Exclusão: {formatPolicyState(policy.capabilities.deleteFile)}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            CLI: {formatPolicyState(policy.capabilities.runCli)}
-          </span>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="ml-1 text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap shrink-0"
-          >
-            Ajustar permissões
-          </button>
-        </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          <label
-            htmlFor="agent-model-select"
-            className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400"
-          >
-            <Cpu className="h-3.5 w-3.5" />
-            <span className="whitespace-nowrap">API / Modelo</span>
-          </label>
-          <select
-            id="agent-model-select"
-            value={effectiveKey?.id || ''}
-            onChange={(e) => setSelectedKeyId(e.target.value)}
-            className="max-w-[260px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-          >
-            {vaultKeys.length > 0 ? (
-              vaultKeys.map((vk) => (
-                <option key={vk.id} value={vk.id}>
-                  {vk.providerLabel} · {vk.modelName} {vk.isPrimary ? '(Ativa)' : ''}
-                </option>
-              ))
-            ) : (
-              <option value="">Google Gemini · gemini-4-hydrogen</option>
-            )}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !tokenSaver;
-              setTokenSaver(next);
-              try {
-                localStorage.setItem('sophia_token_saver', String(next));
-              } catch {
-                // ignore
-              }
-            }}
-            title="Leitura fatiada por linhas, compactação de resultados antigos, filtro dinâmico de ferramentas e economia de raciocínio"
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              tokenSaver
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Zap className="h-3.5 w-3.5" />
-            <span>Economia: {tokenSaver ? 'Ativa' : 'Off'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMessages([])}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Nova conversa
-          </button>
-        </div>
+      {/* Minimal sub-header toolbar: only Economia toggle */}
+      <div className="flex items-center justify-end border-b border-slate-200 px-6 py-2.5 dark:border-slate-800">
+        <button
+          type="button"
+          onClick={() => {
+            const next = !tokenSaver;
+            setTokenSaver(next);
+            try {
+              localStorage.setItem('sophia_token_saver', String(next));
+            } catch {
+              // ignore
+            }
+          }}
+          title="Leitura fatiada por linhas, compactação de resultados antigos, filtro dinâmico de ferramentas e economia de raciocínio"
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            tokenSaver
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Zap className="h-3.5 w-3.5" />
+          <span>Economia {tokenSaver ? 'Ativa' : 'Desativada'}</span>
+        </button>
       </div>
 
       {!anyApiReady && (
@@ -309,7 +218,6 @@ export function AgentView({
       {/* Message stream */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto max-w-4xl space-y-6">
-
           {messages.map((msg) => {
             const hasTraces = Boolean(msg.traces && msg.traces.length > 0);
             const isTraceOpen = expandedTraces[msg.id] ?? true;

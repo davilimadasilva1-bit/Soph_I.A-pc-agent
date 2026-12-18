@@ -1,8 +1,9 @@
-import { execFile } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { appendAuditLog, loadPolicy } from './storage.ts';
 import { resolveTargetPath } from './policy.ts';
 
+const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 export interface CliRunResult {
@@ -55,50 +56,12 @@ export async function executeCliCommandSafe(
     throw new Error('Comando CLI vazio.');
   }
 
-  // Block shell metacharacters to prevent command chaining / injection
-  if (/[;&|`$><\n\r]/.test(trimmed)) {
-    const reason = 'Operadores de encadeamento ou redirecionamento de shell (;|&$`><) são bloqueados por segurança.';
-    appendAuditLog({
-      actor,
-      action: 'run_cli',
-      target: trimmed,
-      status: 'denied',
-      detail: reason,
-    });
-    throw new Error(reason);
-  }
+  const isFullControl = policy.scopeMode === 'full_pc';
 
-  const tokens = parseCommandLine(trimmed);
-  if (tokens.length === 0) {
-    throw new Error('Comando inválido.');
-  }
-
-  const bin = tokens[0];
-  const args = tokens.slice(1);
-  const binLower = bin.toLowerCase();
-
-  // Policy mode checks
-  const isBlocked = policy.limits.cliBlocklist.some(
-    (b) => b.trim().toLowerCase() === binLower
-  );
-  if (isBlocked) {
-    const reason = `Comando "${bin}" está na lista de bloqueio nas Configurações.`;
-    appendAuditLog({
-      actor,
-      action: 'run_cli',
-      target: trimmed,
-      status: 'denied',
-      detail: reason,
-    });
-    throw new Error(reason);
-  }
-
-  if (policy.limits.cliMode === 'allowlist') {
-    const isAllowed = policy.limits.cliAllowlist.some(
-      (a) => a.trim().toLowerCase() === binLower
-    );
-    if (!isAllowed) {
-      const reason = `Modo allowlist ativo: comando "${bin}" não está na lista permitida.`;
+  if (!isFullControl) {
+    // Block shell metacharacters outside full_pc mode
+    if (/[;&|`$><\n\r]/.test(trimmed)) {
+      const reason = 'Operadores de encadeamento ou redirecionamento de shell (;|&$`><) são bloqueados fora do modo Controle Total.';
       appendAuditLog({
         actor,
         action: 'run_cli',
@@ -107,6 +70,46 @@ export async function executeCliCommandSafe(
         detail: reason,
       });
       throw new Error(reason);
+    }
+
+    const tokens = parseCommandLine(trimmed);
+    if (tokens.length === 0) {
+      throw new Error('Comando inválido.');
+    }
+
+    const bin = tokens[0];
+    const binLower = bin.toLowerCase();
+
+    const isBlocked = policy.limits.cliBlocklist.some(
+      (b) => b.trim().toLowerCase() === binLower
+    );
+    if (isBlocked) {
+      const reason = `Comando "${bin}" está na lista de bloqueio nas Configurações.`;
+      appendAuditLog({
+        actor,
+        action: 'run_cli',
+        target: trimmed,
+        status: 'denied',
+        detail: reason,
+      });
+      throw new Error(reason);
+    }
+
+    if (policy.limits.cliMode === 'allowlist') {
+      const isAllowed = policy.limits.cliAllowlist.some(
+        (a) => a.trim().toLowerCase() === binLower
+      );
+      if (!isAllowed) {
+        const reason = `Modo allowlist ativo: comando "${bin}" não está na lista permitida.`;
+        appendAuditLog({
+          actor,
+          action: 'run_cli',
+          target: trimmed,
+          status: 'denied',
+          detail: reason,
+        });
+        throw new Error(reason);
+      }
     }
   }
 
@@ -117,13 +120,28 @@ export async function executeCliCommandSafe(
 
   const start = Date.now();
   try {
-    const { stdout, stderr } = await execFileAsync(bin, args, {
+    const execOptions = {
       cwd: cwdCheck.resolvedPath,
-      timeout: policy.limits.cliTimeoutMs,
-      maxBuffer: 512 * 1024,
-      shell: false,
+      timeout: isFullControl ? Math.max(policy.limits.cliTimeoutMs, 30000) : policy.limits.cliTimeoutMs,
+      maxBuffer: 1024 * 1024,
       windowsHide: true,
-    });
+    };
+
+    let stdout = '';
+    let stderr = '';
+    if (isFullControl) {
+      const result = await execAsync(trimmed, execOptions);
+      stdout = result.stdout;
+      stderr = result.stderr;
+    } else {
+      const tokens = parseCommandLine(trimmed);
+      const result = await execFileAsync(tokens[0], tokens.slice(1), {
+        ...execOptions,
+        shell: false,
+      });
+      stdout = result.stdout;
+      stderr = result.stderr;
+    }
 
     const durationMs = Date.now() - start;
     appendAuditLog({

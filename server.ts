@@ -36,8 +36,11 @@ import {
 import {
   countAllFiles,
   deleteFileSafe,
+  deleteTrashItemPermanently,
+  emptyTrash,
   listDirectory,
   readFileSafe,
+  readTrashItemPreview,
   restoreTrashItem,
   searchFilesSafe,
   writeFileSafe,
@@ -328,6 +331,19 @@ app.get('/api/trash', (_req: Request, res: Response) => {
   res.json({ items: loadTrashItems() });
 });
 
+app.get('/api/trash/:id/preview', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!id) {
+      res.status(400).json({ error: 'ID do item na lixeira é obrigatório.' });
+      return;
+    }
+    res.json(readTrashItemPreview(id));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao abrir prévia da lixeira.' });
+  }
+});
+
 app.post('/api/trash/restore', (req: Request, res: Response) => {
   try {
     const { id } = req.body as { id?: string };
@@ -338,6 +354,27 @@ app.post('/api/trash/restore', (req: Request, res: Response) => {
     res.json({ restored: restoreTrashItem(id, 'user') });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao restaurar item.' });
+  }
+});
+
+app.delete('/api/trash/:id', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!id) {
+      res.status(400).json({ error: 'ID do item na lixeira é obrigatório.' });
+      return;
+    }
+    res.json({ deleted: deleteTrashItemPermanently(id, 'user') });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao excluir item da lixeira.' });
+  }
+});
+
+app.post('/api/trash/empty', (_req: Request, res: Response) => {
+  try {
+    res.json(emptyTrash('user'));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao esvaziar a lixeira.' });
   }
 });
 

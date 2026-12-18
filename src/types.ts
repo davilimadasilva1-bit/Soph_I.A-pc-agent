@@ -55,6 +55,9 @@ export interface TrashItem {
   deletedAt: string;
   size: number;
   deletedBy: 'user' | 'agent';
+  itemType?: 'file' | 'directory';
+  recoverable?: boolean;
+  source?: 'delete_tool' | 'files_ui' | 'cli';
 }
 
 export interface McpToolSpec {
@@ -333,6 +336,13 @@ export const VAULT_PROVIDER_PRESETS: ProviderPreset[] = [
     modelPlaceholder: 'ex: llama3.1, qwen2.5-coder',
   },
 ];
+
+export interface ChatConversation {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
 
 export interface ProviderStatus {
   id: string;

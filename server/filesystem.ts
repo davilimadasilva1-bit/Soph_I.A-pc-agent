@@ -130,7 +130,7 @@ export function readFileSafe(
   }
 
   const maxBytes = policy.limits.maxFileSizeKb * 1024;
-  if (stat.size > maxBytes) {
+  if (policy.scopeMode !== 'full_pc' && stat.size > maxBytes) {
     throw new Error(
       `Arquivo excede o limite de leitura (${policy.limits.maxFileSizeKb} KB). Ajuste nas Configurações.`
     );
@@ -216,7 +216,7 @@ export function writeFileSafe(
 
   const byteLen = Buffer.byteLength(content, 'utf-8');
   const maxBytes = policy.limits.maxFileSizeKb * 1024;
-  if (byteLen > maxBytes) {
+  if (policy.scopeMode !== 'full_pc' && byteLen > maxBytes) {
     throw new Error(`Conteúdo excede o limite configurado (${policy.limits.maxFileSizeKb} KB).`);
   }
 
@@ -262,6 +262,8 @@ export function editFileReplaceSafe(
   };
 }
 
+const MAX_TRASH_COPY_BYTES = 50 * 1024 * 1024; // 50 MB cap for automatic recovery copy
+
 export function deleteFileSafe(
   filePath: string,
   actor: 'user' | 'agent'
@@ -302,54 +304,76 @@ export function deleteFileSafe(
       throw new Error('Por segurança, pastas não vazias não podem ser apagadas em um único passo.');
     }
     fs.rmdirSync(check.resolvedPath);
-    appendAuditLog({
-      actor,
-      action: 'delete_directory',
-      target: check.resolvedPath,
-      status: 'allowed',
-      detail: 'Pasta vazia removida',
-    });
-    return { path: check.resolvedPath, movedToTrash: false };
-  }
 
-  if (policy.limits.softDeleteToTrash) {
     const id = crypto.randomUUID();
-    const trashTarget = path.join(TRASH_DIR, `${id}__${path.basename(check.resolvedPath)}`);
-    fs.mkdirSync(TRASH_DIR, { recursive: true });
-    fs.copyFileSync(check.resolvedPath, trashTarget);
-    fs.unlinkSync(check.resolvedPath);
-
     const trashList = loadTrashItems();
     const item: TrashItem = {
       id,
       originalPath: check.resolvedPath,
       originalName: path.basename(check.resolvedPath),
       deletedAt: new Date().toISOString(),
-      size: stat.size,
+      size: 0,
       deletedBy: actor,
+      itemType: 'directory',
+      recoverable: true,
+      source: actor === 'agent' ? 'delete_tool' : 'files_ui',
     };
     saveTrashItems([item, ...trashList]);
 
     appendAuditLog({
       actor,
-      action: 'soft_delete_file',
+      action: 'delete_directory',
       target: check.resolvedPath,
       status: 'allowed',
-      detail: `Movido para lixeira segura (ID: ${id.slice(0, 8)})`,
+      detail: `Pasta vazia removida e registrada na lixeira (ID: ${id.slice(0, 8)})`,
     });
-
     return { path: check.resolvedPath, movedToTrash: true, trashId: id };
   }
 
+  const id = crypto.randomUUID();
+  const shouldKeepCopy =
+    stat.size <= MAX_TRASH_COPY_BYTES &&
+    (policy.scopeMode === 'full_pc' || policy.limits.softDeleteToTrash);
+
+  let copiedToTrash = false;
+  if (shouldKeepCopy) {
+    try {
+      const trashTarget = path.join(TRASH_DIR, `${id}__${path.basename(check.resolvedPath)}`);
+      fs.mkdirSync(TRASH_DIR, { recursive: true });
+      fs.copyFileSync(check.resolvedPath, trashTarget);
+      copiedToTrash = true;
+    } catch {
+      copiedToTrash = false;
+    }
+  }
+
   fs.unlinkSync(check.resolvedPath);
+
+  const trashList = loadTrashItems();
+  const item: TrashItem = {
+    id,
+    originalPath: check.resolvedPath,
+    originalName: path.basename(check.resolvedPath),
+    deletedAt: new Date().toISOString(),
+    size: stat.size,
+    deletedBy: actor,
+    itemType: 'file',
+    recoverable: copiedToTrash,
+    source: actor === 'agent' ? 'delete_tool' : 'files_ui',
+  };
+  saveTrashItems([item, ...trashList]);
+
   appendAuditLog({
     actor,
-    action: 'hard_delete_file',
+    action: copiedToTrash ? 'soft_delete_file' : 'hard_delete_file',
     target: check.resolvedPath,
     status: 'allowed',
-    detail: 'Removido permanentemente do disco',
+    detail: copiedToTrash
+      ? `Movido para lixeira do app (ID: ${id.slice(0, 8)})`
+      : `Removido do disco e registrado na lixeira (${stat.size > MAX_TRASH_COPY_BYTES ? 'acima de 50 MB' : 'sem cópia de recuperação'})`,
   });
-  return { path: check.resolvedPath, movedToTrash: false };
+
+  return { path: check.resolvedPath, movedToTrash: copiedToTrash, trashId: id };
 }
 
 export function restoreTrashItem(trashId: string, actor: 'user' | 'agent'): TrashItem {
@@ -361,19 +385,27 @@ export function restoreTrashItem(trashId: string, actor: 'user' | 'agent'): Tras
   }
 
   const item = items[idx];
+  if (item.recoverable === false) {
+    throw new Error('Este item está salvo apenas como registro e não possui cópia para restauração.');
+  }
+
   const check = resolveTargetPath(item.originalPath, policy);
   if (!check.ok) {
     throw new Error(check.reason || 'Caminho de restauração não autorizado pela política atual.');
   }
 
-  const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
-  if (!fs.existsSync(storedPath)) {
-    throw new Error('Arquivo físico da lixeira não encontrado.');
-  }
+  if (item.itemType === 'directory') {
+    fs.mkdirSync(check.resolvedPath, { recursive: true });
+  } else {
+    const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
+    if (!fs.existsSync(storedPath)) {
+      throw new Error('Arquivo físico da lixeira não encontrado.');
+    }
 
-  fs.mkdirSync(path.dirname(check.resolvedPath), { recursive: true });
-  fs.copyFileSync(storedPath, check.resolvedPath);
-  fs.unlinkSync(storedPath);
+    fs.mkdirSync(path.dirname(check.resolvedPath), { recursive: true });
+    fs.copyFileSync(storedPath, check.resolvedPath);
+    fs.unlinkSync(storedPath);
+  }
 
   const next = items.filter((t) => t.id !== trashId);
   saveTrashItems(next);
@@ -383,10 +415,117 @@ export function restoreTrashItem(trashId: string, actor: 'user' | 'agent'): Tras
     action: 'restore_file',
     target: check.resolvedPath,
     status: 'allowed',
-    detail: 'Restaurado da lixeira segura',
+    detail: item.itemType === 'directory' ? 'Pasta restaurada da lixeira' : 'Restaurado da lixeira',
   });
 
   return item;
+}
+
+export function readTrashItemPreview(trashId: string): {
+  item: TrashItem;
+  content: string;
+  truncated: boolean;
+  binary: boolean;
+} {
+  const items = loadTrashItems();
+  const item = items.find((t) => t.id === trashId);
+  if (!item) {
+    throw new Error('Item não encontrado na lixeira.');
+  }
+  if (item.itemType === 'directory') {
+    return {
+      item,
+      content: 'Pasta vazia removida. Clique em "Restaurar" para recriá-la no caminho original.',
+      truncated: false,
+      binary: false,
+    };
+  }
+  if (item.recoverable === false) {
+    return {
+      item,
+      content: 'Este item foi registrado apenas no histórico da lixeira (sem cópia física salva para recuperação).',
+      truncated: false,
+      binary: false,
+    };
+  }
+  const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
+  if (!fs.existsSync(storedPath)) {
+    throw new Error('Arquivo físico da lixeira não encontrado.');
+  }
+  const stat = fs.statSync(storedPath);
+  const maxPreviewBytes = 128 * 1024;
+  const fd = fs.openSync(storedPath, 'r');
+  try {
+    const readLen = Math.min(stat.size, maxPreviewBytes);
+    const buffer = Buffer.alloc(readLen);
+    fs.readSync(fd, buffer, 0, readLen, 0);
+    const sample = buffer.subarray(0, Math.min(readLen, 1024));
+    const isBinary = sample.includes(0);
+    if (isBinary) {
+      return {
+        item,
+        content: 'Pré-visualização indisponível para arquivo binário.',
+        truncated: false,
+        binary: true,
+      };
+    }
+    return {
+      item,
+      content: buffer.toString('utf8'),
+      truncated: stat.size > maxPreviewBytes,
+      binary: false,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function deleteTrashItemPermanently(trashId: string, actor: 'user' | 'agent' = 'user'): TrashItem {
+  const items = loadTrashItems();
+  const item = items.find((t) => t.id === trashId);
+  if (!item) {
+    throw new Error('Item não encontrado na lixeira.');
+  }
+  if (item.itemType !== 'directory') {
+    const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
+    if (fs.existsSync(storedPath)) {
+      fs.unlinkSync(storedPath);
+    }
+  }
+  saveTrashItems(items.filter((t) => t.id !== trashId));
+  appendAuditLog({
+    actor,
+    action: 'purge_trash_item',
+    target: item.originalPath,
+    status: 'allowed',
+    detail: 'Removido permanentemente da lixeira',
+  });
+  return item;
+}
+
+export function emptyTrash(actor: 'user' | 'agent' = 'user'): { removed: number } {
+  const items = loadTrashItems();
+  for (const item of items) {
+    if (item.itemType !== 'directory') {
+      const storedPath = path.join(TRASH_DIR, `${item.id}__${item.originalName}`);
+      try {
+        if (fs.existsSync(storedPath)) {
+          fs.unlinkSync(storedPath);
+        }
+      } catch {
+        // ignore missing physical copy
+      }
+    }
+  }
+  saveTrashItems([]);
+  appendAuditLog({
+    actor,
+    action: 'empty_trash',
+    target: 'Lixeira do app',
+    status: 'allowed',
+    detail: `${items.length} item(ns) removido(s) permanentemente`,
+  });
+  return { removed: items.length };
 }
 
 export function searchFilesSafe(
@@ -451,7 +590,8 @@ export function searchFilesSafe(
             });
           }
         } else {
-          if (size > policy.limits.maxFileSizeKb * 1024) continue;
+          if (policy.scopeMode !== 'full_pc' && size > policy.limits.maxFileSizeKb * 1024) continue;
+          if (policy.scopeMode === 'full_pc' && size > 20 * 1024 * 1024) continue;
           try {
             const text = fs.readFileSync(full, 'utf-8');
             const lines = text.split(/\r?\n/);

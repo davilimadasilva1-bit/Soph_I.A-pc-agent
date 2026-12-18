@@ -228,9 +228,14 @@ function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
       ? ['6. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
       : []),
     '--- Estado atual ---',
-    `Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode} | Lixeira: ${policy.limits.softDeleteToTrash ? 'on' : 'off'}`,
-    `Pastas: ${policy.allowedRoots.join(', ')}`,
-    `Protegidas: ${policy.protectedExtensions.join(', ')}`,
+    `Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode}`,
+    ...(policy.scopeMode === 'full_pc'
+      ? ['Controle Total ativo: todas as pastas, arquivos, extensões e comandos CLI estão permitidos sem bloqueios.']
+      : [
+          `Lixeira: ${policy.limits.softDeleteToTrash ? 'on' : 'off'}`,
+          `Pastas: ${policy.allowedRoots.join(', ')}`,
+          `Protegidas: ${policy.protectedExtensions.join(', ')}`,
+        ]),
     `MCPs: ${mcpServers.map((s) => s.name).join(', ') || 'Nenhum'}`,
     `Política: busca=${policy.capabilities.listAndFind}, leitura=${policy.capabilities.readFile}, edição=${policy.capabilities.createOrEditFile}, exclusão=${policy.capabilities.deleteFile}, cli=${policy.capabilities.runCli}`,
   ];
@@ -326,6 +331,10 @@ function precheckSecurity(call: UnifiedToolCall): string | null {
   const name = call.name || '';
   const args = (call.args || {}) as Record<string, unknown>;
   const policy = loadPolicy();
+
+  if (policy.scopeMode === 'full_pc') {
+    return null;
+  }
 
   if (
     name === 'list_directory' ||

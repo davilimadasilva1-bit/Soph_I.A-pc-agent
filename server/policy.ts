@@ -23,7 +23,25 @@ export function resolveTargetPath(rawPath: string, policy: PermissionPolicy): Pa
     candidate = path.resolve(defaultRoot, trimmed);
   }
 
-  // Always protect internal soph_I.A policy & audit directory
+  // In full_pc mode, permit access to any path without restrictions
+  if (policy.scopeMode === 'full_pc') {
+    let realCandidate = candidate;
+    try {
+      if (fs.existsSync(candidate)) {
+        realCandidate = fs.realpathSync(candidate);
+      } else {
+        const parent = path.dirname(candidate);
+        if (fs.existsSync(parent)) {
+          realCandidate = path.join(fs.realpathSync(parent), path.basename(candidate));
+        }
+      }
+    } catch {
+      // Keep resolved candidate if realpath cannot be inspected
+    }
+    return { ok: true, resolvedPath: realCandidate, matchedRoot: defaultRoot };
+  }
+
+  // Always protect internal soph_I.A policy & audit directory outside full_pc mode
   const resolvedConfig = path.resolve(CONFIG_DIR);
   if (candidate === resolvedConfig || candidate.startsWith(resolvedConfig + path.sep)) {
     return {
@@ -78,44 +96,43 @@ export function resolveTargetPath(rawPath: string, policy: PermissionPolicy): Pa
   }
 
   // In sandbox or custom mode, enforce strict boundary containment
-  if (policy.scopeMode !== 'full_pc') {
-    let matchedRoot = '';
-    for (const root of policy.allowedRoots) {
-      const resolvedRoot = path.resolve(root);
-      let realRoot = resolvedRoot;
-      try {
-        if (fs.existsSync(resolvedRoot)) {
-          realRoot = fs.realpathSync(resolvedRoot);
-        }
-      } catch {
-        // ignore
+  let matchedRoot = '';
+  for (const root of policy.allowedRoots) {
+    const resolvedRoot = path.resolve(root);
+    let realRoot = resolvedRoot;
+    try {
+      if (fs.existsSync(resolvedRoot)) {
+        realRoot = fs.realpathSync(resolvedRoot);
       }
-
-      if (
-        realCandidate === realRoot ||
-        realCandidate.startsWith(realRoot + path.sep)
-      ) {
-        matchedRoot = resolvedRoot;
-        break;
-      }
+    } catch {
+      // ignore
     }
 
-    if (!matchedRoot) {
-      return {
-        ok: false,
-        resolvedPath: candidate,
-        matchedRoot: defaultRoot,
-        reason: `Caminho fora das pastas autorizadas. Ajuste o escopo em Permissões para acessar: ${candidate}`,
-      };
+    if (
+      realCandidate === realRoot ||
+      realCandidate.startsWith(realRoot + path.sep)
+    ) {
+      matchedRoot = resolvedRoot;
+      break;
     }
-
-    return { ok: true, resolvedPath: realCandidate, matchedRoot };
   }
 
-  return { ok: true, resolvedPath: realCandidate, matchedRoot: defaultRoot };
+  if (!matchedRoot) {
+    return {
+      ok: false,
+      resolvedPath: candidate,
+      matchedRoot: defaultRoot,
+      reason: `Caminho fora das pastas autorizadas. Ajuste o escopo em Permissões para acessar: ${candidate}`,
+    };
+  }
+
+  return { ok: true, resolvedPath: realCandidate, matchedRoot };
 }
 
 export function isExtensionProtected(filePath: string, policy: PermissionPolicy): boolean {
+  if (policy.scopeMode === 'full_pc') {
+    return false;
+  }
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath).toLowerCase();
   return policy.protectedExtensions.some((pattern) => {
