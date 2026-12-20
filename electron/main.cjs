@@ -9,6 +9,7 @@ const {
   Notification,
   nativeImage,
   shell,
+  session,
 } = require('electron');
 const { spawn } = require('child_process');
 const http = require('http');
@@ -253,6 +254,25 @@ ipcMain.handle('sophia:open-external', async (_event, url) => {
 
 app.whenReady().then(async () => {
   try {
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+      const isLocal = !requestingOrigin || requestingOrigin.startsWith('http://127.0.0.1');
+      if (isLocal && (permission === 'media' || permission === 'audioCapture' || permission === 'microphone')) {
+        return true;
+      }
+      return false;
+    });
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+      const origin = details?.requestingUrl || '';
+      const isLocal = !origin || origin.startsWith('http://127.0.0.1');
+      const mediaTypes = Array.isArray(details?.mediaTypes) ? details.mediaTypes : [];
+      const audioOnly = mediaTypes.length === 0 || mediaTypes.every((t) => t === 'audio');
+      if (isLocal && (permission === 'media' || permission === 'audioCapture') && audioOnly) {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+
     await startBackendServer();
     createWindow();
     setupDesktopTrayAndShortcut();

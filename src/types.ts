@@ -165,6 +165,7 @@ export interface ChatMessage {
   model?: string;
   traces?: AgentTraceStep[];
   pendingApproval?: PendingApproval;
+  stepWarning?: string;
   error?: string;
 }
 

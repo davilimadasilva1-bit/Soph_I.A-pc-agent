@@ -606,18 +606,58 @@ app.delete('/api/audit', (_req: Request, res: Response) => {
 
 // Multi-provider Agent APIs
 app.post('/api/agent/chat', async (req: Request, res: Response) => {
-  try {
-    const { history, model, apiKeyId, tokenSaver } = req.body as {
-      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
-      model?: string;
-      apiKeyId?: string;
-      tokenSaver?: boolean;
+  const { history, model, apiKeyId, tokenSaver, stream, maxSteps } = req.body as {
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    model?: string;
+    apiKeyId?: string;
+    tokenSaver?: boolean;
+    stream?: boolean;
+    maxSteps?: number;
+  };
+  if (!Array.isArray(history) || history.length === 0) {
+    res.status(400).json({ error: 'Histórico de mensagens inválido.' });
+    return;
+  }
+
+  if (stream) {
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const writeLine = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
     };
-    if (!Array.isArray(history) || history.length === 0) {
-      res.status(400).json({ error: 'Histórico de mensagens inválido.' });
-      return;
+    try {
+      const output = await runAgentChat(
+        history,
+        model,
+        apiKeyId,
+        tokenSaver !== false,
+        (label) => writeLine({ type: 'status', label }),
+        maxSteps,
+        (warning) => writeLine({ type: 'warning', warning })
+      );
+      writeLine({ type: 'result', data: output });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
+      writeLine({ type: 'error', error: message });
+    } finally {
+      res.end();
     }
-    const output = await runAgentChat(history, model, apiKeyId, tokenSaver !== false);
+    return;
+  }
+
+  try {
+    const output = await runAgentChat(
+      history,
+      model,
+      apiKeyId,
+      tokenSaver !== false,
+      undefined,
+      maxSteps
+    );
     res.json(output);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
@@ -626,15 +666,44 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
 });
 
 app.post('/api/agent/approve', async (req: Request, res: Response) => {
-  try {
-    const { actionId, decision } = req.body as {
-      actionId?: string;
-      decision?: 'approve' | 'deny';
+  const { actionId, decision, stream } = req.body as {
+    actionId?: string;
+    decision?: 'approve' | 'deny';
+    stream?: boolean;
+  };
+  if (!actionId || (decision !== 'approve' && decision !== 'deny')) {
+    res.status(400).json({ error: 'Informe actionId e decision (approve ou deny).' });
+    return;
+  }
+
+  if (stream) {
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const writeLine = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
     };
-    if (!actionId || (decision !== 'approve' && decision !== 'deny')) {
-      res.status(400).json({ error: 'Informe actionId e decision (approve ou deny).' });
-      return;
+    try {
+      const output = await resolvePendingApproval(
+        actionId,
+        decision,
+        (label) => writeLine({ type: 'status', label }),
+        (warning) => writeLine({ type: 'warning', warning })
+      );
+      writeLine({ type: 'result', data: output });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro ao processar aprovação.';
+      writeLine({ type: 'error', error: message });
+    } finally {
+      res.end();
     }
+    return;
+  }
+
+  try {
     const output = await resolvePendingApproval(actionId, decision);
     res.json(output);
   } catch (err: unknown) {

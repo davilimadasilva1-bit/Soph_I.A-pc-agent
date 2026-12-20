@@ -36,6 +36,20 @@ export interface AgentRuntimeConfig {
   maxContextMessages: number;
   extraHeaders: Record<string, string>;
   tokenSaver: boolean;
+  maxSteps: number;
+}
+
+const ALLOWED_MAX_STEPS = [10, 20, 30, 40, 50, 60] as const;
+
+export function normalizeMaxSteps(value?: unknown): number {
+  const num = Number(value);
+  if (ALLOWED_MAX_STEPS.includes(num as (typeof ALLOWED_MAX_STEPS)[number])) {
+    return num;
+  }
+  if (Number.isFinite(num) && num >= 10) {
+    return Math.min(60, Math.round(num / 10) * 10);
+  }
+  return 20;
 }
 
 interface UnifiedToolCall {
@@ -69,6 +83,8 @@ interface PendingSessionState {
   remainingCalls: UnifiedToolCall[];
   collectedResults: UnifiedToolResult[];
   traces: AgentTraceStep[];
+  stepsUsed: number;
+  warnedAt80: boolean;
 }
 
 const pendingStore = new Map<string, PendingSessionState>();
@@ -118,8 +134,10 @@ function normalizeAnthropicEndpoint(url: string): string {
 function resolveRuntimeConfig(
   requestedApiKeyId?: string,
   requestedModel?: string,
-  tokenSaver = true
+  tokenSaver = true,
+  maxSteps?: number
 ): AgentRuntimeConfig {
+  const safeMaxSteps = normalizeMaxSteps(maxSteps);
   const entry = requestedApiKeyId ? getVaultKeyById(requestedApiKeyId) : getPrimaryApiKey();
   const envGeminiKey =
     process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
@@ -164,6 +182,7 @@ function resolveRuntimeConfig(
       maxContextMessages: entry.maxContextMessages || 14,
       extraHeaders: parseExtraHeaders(entry.extraHeaders),
       tokenSaver,
+      maxSteps: safeMaxSteps,
     };
   }
 
@@ -189,6 +208,7 @@ function resolveRuntimeConfig(
     maxContextMessages: 14,
     extraHeaders: {},
     tokenSaver,
+    maxSteps: safeMaxSteps,
   };
 }
 
@@ -212,6 +232,7 @@ function createGeminiClient(runtime: AgentRuntimeConfig): GoogleGenAI {
 function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
   const policy = loadPolicy();
   const mcpServers = loadMcpServers().filter((s) => s.enabled);
+  const preWarnThreshold = Math.round(runtime.maxSteps * 0.7);
 
   // Static instructions first to maximize provider prompt caching across turns
   const lines = [
@@ -220,15 +241,21 @@ function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
     'Responda em Português (Brasil), de forma direta, objetiva e precisa.',
     'Regras:',
     '1. Use as ferramentas disponíveis para inspecionar pastas, localizar, ler, editar ou apagar — nunca invente caminhos ou conteúdos.',
-    '2. Em arquivos grandes, use search_in_files ou read_file com startLine/endLine em vez de reler tudo.',
+    '2. Higiene de leitura de arquivos grandes: Em arquivos grandes, nunca leia o arquivo inteiro. Use search_in_files para localizar e read_file com startLine/endLine (máx. 400 linhas) para ler apenas o trecho necessário.',
     '3. Antes de editar um arquivo existente, leia apenas o trecho necessário quando possível.',
-    '4. Se uma ferramenta retornar erro de permissão ou segurança, explique a regra que impediu a ação.',
-    '5. Ao concluir, informe resumidamente os caminhos exatos modificados ou encontrados.',
+    '4. Diretriz de scripts para tarefas longas: Para tarefas que exigirem mais de 5 chamadas encadeadas de ferramenta (limpezas de arquivos, buscas em massa, automações web longas, múltiplas edições), gere um script Python (.py) ou PowerShell (.bat/.ps1) na pasta Workspace e execute com um único comando CLI, reportando o resultado de forma resumida. Para operações simples e pontuais (ler 1 trecho de arquivo, editar 1 linha, consultar 1 processo), continue usando a ferramenta direta. A pasta Workspace padrão é: C:\\Users\\davi1\\Documents\\soph_I.A-Workspace',
+    '5. Fechamento pós-automação web: Ao final de qualquer automação com navegador (Playwright), chame browser_close para fechar a janela e evitar processos órfãos do Chrome.',
+    '6. Notificações proativas: Ao concluir tarefas que levem mais de 2 minutos ou múltiplas etapas, envie uma notificação desktop (notify, via desktop_windows_control com action="notify" ou ferramenta notify disponível) com o resumo do resultado, para o usuário não precisar monitorar a tela.',
+    '7. Exclusão segura (soft delete): Nunca exclua arquivos permanentemente. Use sempre a lixeira segura (soft delete). Ao apagar, informe o ID de restauração. Se o usuário pedir exclusão permanente, confirme duas vezes antes.',
+    '8. Contorno de bloqueio de operadores de shell: Quando o CLI Runner rejeitar operadores de shell (|, &&, >, ;), não reporte falha: escreva o comando completo dentro de um script .bat ou .ps1 no Workspace e execute o script com um único comando CLI.',
+    '9. Orçamento de etapas com aviso prévio: Antes de iniciar uma tarefa, estime o número de chamadas de ferramenta necessárias. Se a estimativa for maior que 70% do limite atual configurado pelo usuário, avise ANTES de começar e proponha a versão em script de execução única.',
+    '10. Se uma ferramenta retornar erro de permissão ou segurança, explique a regra que impediu a ação.',
+    '11. Ao concluir, informe resumidamente os caminhos exatos modificados ou encontrados.',
     ...(runtime.tokenSaver
-      ? ['6. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
+      ? ['12. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
       : []),
     '--- Estado atual ---',
-    `Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode}`,
+    `Limite etapas: ${runtime.maxSteps} (aviso prévio 70% = ${preWarnThreshold} chamadas) | Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode}`,
     ...(policy.scopeMode === 'full_pc'
       ? ['Controle Total ativo: todas as pastas, arquivos, extensões e comandos CLI estão permitidos sem bloqueios.']
       : [
@@ -383,6 +410,9 @@ export interface AgentTurnOutput {
   model: string;
   traces: AgentTraceStep[];
   pendingApproval?: PendingApproval;
+  stepWarning?: string;
+  stepsUsed?: number;
+  maxSteps?: number;
 }
 
 function clampOutputText(text: string, maxChars: number): string {
@@ -713,12 +743,70 @@ async function callProviderModel(
   return { text, calls };
 }
 
+function shortTargetLabel(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const base = s.split(/[\\/]/).filter(Boolean).pop() || s;
+  return base.length > 28 ? `${base.slice(0, 28)}…` : base;
+}
+
+function describeToolActivity(name: string, args: Record<string, unknown>): string {
+  const file = shortTargetLabel(args.path);
+  switch (name) {
+    case 'list_directory':
+      return file ? `listando ${file}...` : 'listando pasta...';
+    case 'find_files':
+      return 'procurando arquivos...';
+    case 'search_in_files':
+      return 'pesquisando nos arquivos...';
+    case 'read_file':
+      return file ? `lendo ${file}...` : 'lendo arquivo...';
+    case 'write_file':
+      return file ? `salvando ${file}...` : 'salvando arquivo...';
+    case 'edit_file_replace':
+      return file ? `editando ${file}...` : 'editando arquivo...';
+    case 'delete_file':
+      return file ? `apagando ${file}...` : 'apagando arquivo...';
+    case 'list_trash':
+      return 'consultando lixeira...';
+    case 'restore_trash_item':
+      return 'restaurando da lixeira...';
+    case 'run_cli_command': {
+      const cmd = String(args.command || '').trim().split(/\s+/)[0] || '';
+      return cmd ? `executando ${cmd}...` : 'executando comando...';
+    }
+    case 'desktop_system_info':
+      return 'verificando sistema...';
+    case 'desktop_list_processes':
+      return 'listando processos...';
+    case 'desktop_clipboard':
+      return args.action === 'write' ? 'copiando texto...' : 'lendo área de transferência...';
+    case 'desktop_open_target':
+      return shortTargetLabel(args.target)
+        ? `abrindo ${shortTargetLabel(args.target)}...`
+        : 'abrindo alvo...';
+    case 'desktop_windows_control':
+      return 'controlando janelas...';
+    case 'web_fetch_snapshot':
+      return 'lendo página web...';
+    case 'web_extract_links':
+      return 'extraindo links...';
+    default:
+      return name.startsWith('ext_') ? `executando ferramenta MCP...` : `executando ${name}...`;
+  }
+}
+
 async function processToolQueue(
   runtime: AgentRuntimeConfig,
   messages: UnifiedMessage[],
   calls: UnifiedToolCall[],
   collectedResults: UnifiedToolResult[],
-  traces: AgentTraceStep[]
+  traces: AgentTraceStep[],
+  onStatus?: (label: string) => void,
+  stepContext: { stepsUsed: number; warnedAt80: boolean; stepWarning?: string } = {
+    stepsUsed: 1,
+    warnedAt80: false,
+  }
 ): Promise<
   | { paused: true; output: AgentTurnOutput }
   | { paused: false; nextMessages: UnifiedMessage[] }
@@ -822,6 +910,8 @@ async function processToolQueue(
         remainingCalls: calls.slice(i + 1),
         collectedResults: [...collectedResults],
         traces: [...traces],
+        stepsUsed: stepContext.stepsUsed,
+        warnedAt80: stepContext.warnedAt80,
       });
 
       return {
@@ -832,11 +922,15 @@ async function processToolQueue(
           model: runtime.modelName,
           traces,
           pendingApproval: approval,
+          stepWarning: stepContext.stepWarning,
+          stepsUsed: stepContext.stepsUsed,
+          maxSteps: runtime.maxSteps,
         },
       };
     }
 
     try {
+      onStatus?.(describeToolActivity(name, args));
       const result = await executeMcpTool(name, args, 'agent', {
         compact: runtime.tokenSaver,
       });
@@ -925,15 +1019,37 @@ function summarizeResult(toolName: string, result: unknown): string {
   return 'Concluído';
 }
 
+function formatRemainingWarning(remaining: number): string {
+  const unit = remaining === 1 ? 'etapa' : 'etapas';
+  return `⚠️ Restam ${remaining} ${unit} para esta solicitação`;
+}
+
 async function continueAgentLoop(
   runtime: AgentRuntimeConfig,
   initialMessages: UnifiedMessage[],
-  traces: AgentTraceStep[]
+  traces: AgentTraceStep[],
+  onStatus?: (label: string) => void,
+  onWarning?: (warning: string) => void,
+  startStep = 0,
+  initialWarned = false
 ): Promise<AgentTurnOutput> {
   let messages = initialMessages;
-  const maxSteps = 8;
+  const maxSteps = runtime.maxSteps;
+  const warningThreshold = Math.ceil(maxSteps * 0.8);
+  let warnedAt80 = initialWarned;
+  let lastWarning: string | undefined;
 
-  for (let step = 0; step < maxSteps; step += 1) {
+  for (let step = startStep; step < maxSteps; step += 1) {
+    const usedSteps = step + 1;
+    const remaining = maxSteps - usedSteps;
+
+    if (usedSteps >= warningThreshold && remaining > 0) {
+      lastWarning = formatRemainingWarning(remaining);
+      warnedAt80 = true;
+      onWarning?.(lastWarning);
+    }
+
+    onStatus?.(step === 0 ? 'pensando...' : 'analisando resultados...');
     const res = await callProviderModel(runtime, messages, true);
 
     if (res.calls.length > 0) {
@@ -946,11 +1062,30 @@ async function continueAgentLoop(
           geminiContent: res.geminiContent,
         },
       ];
-      const queueRes = await processToolQueue(runtime, updatedMessages, res.calls, [], traces);
+      const queueRes = await processToolQueue(
+        runtime,
+        updatedMessages,
+        res.calls,
+        [],
+        traces,
+        onStatus,
+        { stepsUsed: usedSteps, warnedAt80, stepWarning: lastWarning }
+      );
       if (queueRes.paused) {
         return queueRes.output;
       }
-      messages = queueRes.nextMessages;
+      if (lastWarning && remaining > 0 && remaining <= 2) {
+        // Gentle heads-up inside tool result context so model wraps up cleanly
+        messages = [
+          ...queueRes.nextMessages,
+          {
+            role: 'user',
+            text: `[Sistema] ${lastWarning}. Se precisar de mais operações, resuma o progresso ou agrupe em um único script no Workspace.`,
+          },
+        ];
+      } else {
+        messages = queueRes.nextMessages;
+      }
       continue;
     }
 
@@ -959,14 +1094,20 @@ async function continueAgentLoop(
       text: clampOutputText(res.text || 'Concluído.', runtime.maxOutputChars),
       model: runtime.modelName,
       traces,
+      stepWarning: lastWarning,
+      stepsUsed: usedSteps,
+      maxSteps,
     };
   }
 
   return {
     status: 'completed',
-    text: 'Limite de etapas do agente atingido para esta solicitação.',
+    text: `Limite de etapas (${maxSteps}) do agente atingido para esta solicitação.`,
     model: runtime.modelName,
     traces,
+    stepWarning: lastWarning,
+    stepsUsed: maxSteps,
+    maxSteps,
   };
 }
 
@@ -974,9 +1115,17 @@ export async function runAgentChat(
   history: Array<{ role: 'user' | 'assistant'; text: string }>,
   requestedModel?: string,
   requestedApiKeyId?: string,
-  tokenSaver = true
+  tokenSaver = true,
+  onStatus?: (label: string) => void,
+  requestedMaxSteps?: number,
+  onWarning?: (warning: string) => void
 ): Promise<AgentTurnOutput> {
-  const runtime = resolveRuntimeConfig(requestedApiKeyId, requestedModel, tokenSaver);
+  const runtime = resolveRuntimeConfig(
+    requestedApiKeyId,
+    requestedModel,
+    tokenSaver,
+    requestedMaxSteps
+  );
   const filtered = history.filter((m) => m.text.trim().length > 0);
   const sliced = filtered.slice(-Math.max(1, runtime.maxContextMessages || 14));
 
@@ -992,12 +1141,14 @@ export async function runAgentChat(
   });
 
   const traces: AgentTraceStep[] = [];
-  return continueAgentLoop(runtime, messages, traces);
+  return continueAgentLoop(runtime, messages, traces, onStatus, onWarning, 0, false);
 }
 
 export async function resolvePendingApproval(
   actionId: string,
-  decision: 'approve' | 'deny'
+  decision: 'approve' | 'deny',
+  onStatus?: (label: string) => void,
+  onWarning?: (warning: string) => void
 ): Promise<AgentTurnOutput> {
   const session = pendingStore.get(actionId);
   if (!session) {
@@ -1005,8 +1156,17 @@ export async function resolvePendingApproval(
   }
   pendingStore.delete(actionId);
 
-  const { runtime, currentCall, remainingCalls, collectedResults, messages, traces, approval } =
-    session;
+  const {
+    runtime,
+    currentCall,
+    remainingCalls,
+    collectedResults,
+    messages,
+    traces,
+    approval,
+    stepsUsed,
+    warnedAt80,
+  } = session;
   const name = currentCall.name || 'unknown_tool';
   const args = (currentCall.args || {}) as Record<string, unknown>;
 
@@ -1030,6 +1190,7 @@ export async function resolvePendingApproval(
     });
   } else {
     try {
+      onStatus?.(describeToolActivity(name, args));
       const result = await executeMcpTool(name, args, 'agent', {
         compact: runtime.tokenSaver,
       });
@@ -1062,19 +1223,37 @@ export async function resolvePendingApproval(
       messages,
       remainingCalls,
       collectedResults,
-      traces
+      traces,
+      onStatus,
+      { stepsUsed, warnedAt80 }
     );
     if (queueRes.paused) {
       return queueRes.output;
     }
-    return continueAgentLoop(runtime, queueRes.nextMessages, traces);
+    return continueAgentLoop(
+      runtime,
+      queueRes.nextMessages,
+      traces,
+      onStatus,
+      onWarning,
+      stepsUsed,
+      warnedAt80
+    );
   }
 
   const nextMessages: UnifiedMessage[] = [
     ...messages,
     { role: 'tool_results', results: collectedResults },
   ];
-  return continueAgentLoop(runtime, nextMessages, traces);
+  return continueAgentLoop(
+    runtime,
+    nextMessages,
+    traces,
+    onStatus,
+    onWarning,
+    stepsUsed,
+    warnedAt80
+  );
 }
 
 export async function testVaultApiConnection(params: {
@@ -1121,6 +1300,7 @@ export async function testVaultApiConnection(params: {
     maxContextMessages: 2,
     extraHeaders: parseExtraHeaders(params.extraHeaders),
     tokenSaver: true,
+    maxSteps: 1,
   };
 
   const result = await callProviderModel(

@@ -7,7 +7,10 @@ import {
   Wrench,
   ChevronDown,
   ChevronRight,
-  Zap,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { ChatMessage, ProviderStatus, SystemStatus } from '../types';
 
@@ -16,6 +19,8 @@ interface AgentViewProps {
   primaryKey?: SystemStatus['primaryKey'];
   vaultKeys?: SystemStatus['vaultKeys'];
   messages: ChatMessage[];
+  tokenSaver: boolean;
+  maxSteps: number;
   onMessagesChange: (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => void;
   onWorkspaceMutated: () => void;
 }
@@ -25,22 +30,156 @@ export function AgentView({
   primaryKey,
   vaultKeys = [],
   messages,
+  tokenSaver,
+  maxSteps,
   onMessagesChange,
   onWorkspaceMutated,
 }: AgentViewProps) {
   const [input, setInput] = useState('');
-  const [tokenSaver, setTokenSaver] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('sophia_token_saver');
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
-  });
   const [loading, setLoading] = useState(false);
+  const [activityLabel, setActivityLabel] = useState<string>('pensando...');
+  const [stepWarning, setStepWarning] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+  const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [speakReplies, setSpeakReplies] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sophia_speak_replies') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const recognitionRef = useRef<{
+    stop: () => void;
+    abort: () => void;
+  } | null>(null);
+  const baseInputRef = useRef<string>('');
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  function speakText(text: string) {
+    if (!speakReplies || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const clean = text.replace(/[`*_#>-]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(clean.slice(0, 600));
+      utterance.lang = 'pt-BR';
+      utterance.rate = 1.05;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // ignore synthesis errors
+    }
+  }
+
+  async function toggleMicrophone() {
+    setVoiceError(null);
+    if (listening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setListening(false);
+      return;
+    }
+
+    const SpeechRecognitionCtor =
+      (window as unknown as Record<string, unknown>).SpeechRecognition ||
+      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionCtor) {
+      setVoiceError('Reconhecimento de voz não disponível neste navegador.');
+      return;
+    }
+
+    try {
+      if (navigator.mediaDevices?.getUserMedia) {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    } catch {
+      setVoiceError('Permissão do microfone negada. Libere o acesso ao microfone no navegador ou sistema.');
+      return;
+    }
+
+    try {
+      type RecognitionLike = {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: {
+          results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+        }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      const recognition = new (SpeechRecognitionCtor as new () => RecognitionLike)();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      baseInputRef.current = input.trim();
+
+      recognition.onresult = (event) => {
+        let finalText = '';
+        let interimText = '';
+        for (let i = 0; i < event.results.length; i += 1) {
+          const chunk = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            finalText += chunk;
+          } else {
+            interimText += chunk;
+          }
+        }
+        const combined = [baseInputRef.current, finalText.trim(), interimText.trim()]
+          .filter(Boolean)
+          .join(' ');
+        setInput(combined);
+      };
+
+      recognition.onerror = (event) => {
+        const code = event.error || '';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setVoiceError('Acesso ao microfone bloqueado. Permita o uso nas configurações.');
+        } else if (code === 'no-speech') {
+          setVoiceError('Nenhuma fala detectada. Tente falar mais perto do microfone.');
+        } else if (code !== 'aborted') {
+          setVoiceError('Erro ao captar áudio do microfone.');
+        }
+        setListening(false);
+      };
+
+      recognition.onend = () => {
+        setListening(false);
+        recognitionRef.current = null;
+      };
+
+      recognitionRef.current = recognition;
+      setListening(true);
+      recognition.start();
+    } catch {
+      setVoiceError('Não foi possível iniciar o microfone.');
+      setListening(false);
+    }
+  }
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -67,6 +206,53 @@ export function AgentView({
     onMessagesChange(nextMessages);
     setInput('');
     setLoading(true);
+    setActivityLabel('pensando...');
+    setStepWarning(null);
+
+    async function readAgentResponse(res: Response) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Falha ao consultar o agente.');
+      }
+      if (!contentType.includes('application/x-ndjson') || !res.body) {
+        return res.json();
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: Record<string, unknown> | null = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const evt = JSON.parse(line);
+          if (evt.type === 'status' && typeof evt.label === 'string') {
+            setActivityLabel(evt.label);
+          } else if (evt.type === 'warning' && typeof evt.warning === 'string') {
+            setStepWarning(evt.warning);
+          } else if (evt.type === 'result') {
+            finalResult = evt.data;
+          } else if (evt.type === 'error') {
+            throw new Error(evt.error || 'Falha ao consultar o agente.');
+          }
+        }
+      }
+      if (buffer.trim()) {
+        const evt = JSON.parse(buffer.trim());
+        if (evt.type === 'result') finalResult = evt.data;
+        if (evt.type === 'error') throw new Error(evt.error || 'Falha ao consultar o agente.');
+      }
+      if (!finalResult) {
+        throw new Error('Resposta incompleta do servidor.');
+      }
+      return finalResult;
+    }
 
     try {
       const historyPayload = nextMessages
@@ -81,13 +267,12 @@ export function AgentView({
           apiKeyId: effectiveKey?.id,
           model: effectiveKey?.modelName,
           tokenSaver,
+          maxSteps,
+          stream: true,
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Falha ao consultar o agente.');
-      }
+      const data = await readAgentResponse(res);
 
       const assistantMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -100,9 +285,13 @@ export function AgentView({
         model: data.model,
         traces: data.traces || [],
         pendingApproval: data.pendingApproval,
+        stepWarning: typeof data.stepWarning === 'string' ? data.stepWarning : undefined,
       };
 
       onMessagesChange((prev) => [...prev, assistantMsg]);
+      if (assistantMsg.text && !assistantMsg.pendingApproval) {
+        speakText(assistantMsg.text);
+      }
       onWorkspaceMutated();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro desconhecido.';
@@ -118,6 +307,7 @@ export function AgentView({
       ]);
     } finally {
       setLoading(false);
+      setStepWarning(null);
     }
   }
 
@@ -127,15 +317,54 @@ export function AgentView({
     decision: 'approve' | 'deny'
   ) {
     setResolvingId(actionId);
+    setActivityLabel(decision === 'approve' ? 'executando ação aprovada...' : 'recusando ação...');
     try {
       const res = await fetch('/api/agent/approve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actionId, decision }),
+        body: JSON.stringify({ actionId, decision, stream: true }),
       });
-      const data = await res.json();
+      const contentType = res.headers.get('content-type') || '';
       if (!res.ok) {
-        throw new Error(data.error || 'Erro ao processar decisão.');
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Erro ao processar decisão.');
+      }
+      let data: any = null;
+      if (contentType.includes('application/x-ndjson') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const evt = JSON.parse(line);
+            if (evt.type === 'status' && typeof evt.label === 'string') {
+              setActivityLabel(evt.label);
+            } else if (evt.type === 'warning' && typeof evt.warning === 'string') {
+              setStepWarning(evt.warning);
+            } else if (evt.type === 'result') {
+              data = evt.data;
+            } else if (evt.type === 'error') {
+              throw new Error(evt.error || 'Erro ao processar decisão.');
+            }
+          }
+        }
+        if (buffer.trim()) {
+          const evt = JSON.parse(buffer.trim());
+          if (evt.type === 'result') data = evt.data;
+          if (evt.type === 'error') throw new Error(evt.error || 'Erro ao processar decisão.');
+        }
+      } else {
+        data = await res.json();
+      }
+      if (!data) {
+        throw new Error('Resposta incompleta do servidor.');
       }
 
       onMessagesChange((prev) =>
@@ -149,6 +378,8 @@ export function AgentView({
                 : data.text || 'Operação finalizada.',
             traces: data.traces || m.traces,
             pendingApproval: data.pendingApproval,
+            stepWarning:
+              typeof data.stepWarning === 'string' ? data.stepWarning : m.stepWarning,
           };
         })
       );
@@ -167,6 +398,7 @@ export function AgentView({
       ]);
     } finally {
       setResolvingId(null);
+      setStepWarning(null);
     }
   }
 
@@ -184,31 +416,6 @@ export function AgentView({
 
   return (
     <div className="flex h-full flex-col">
-      {/* Minimal sub-header toolbar: only Economia toggle */}
-      <div className="flex items-center justify-end border-b border-slate-200 px-6 py-2.5 dark:border-slate-800">
-        <button
-          type="button"
-          onClick={() => {
-            const next = !tokenSaver;
-            setTokenSaver(next);
-            try {
-              localStorage.setItem('sophia_token_saver', String(next));
-            } catch {
-              // ignore
-            }
-          }}
-          title="Leitura fatiada por linhas, compactação de resultados antigos, filtro dinâmico de ferramentas e economia de raciocínio"
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-            tokenSaver
-              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
-          }`}
-        >
-          <Zap className="h-3.5 w-3.5" />
-          <span>Economia {tokenSaver ? 'Ativa' : 'Desativada'}</span>
-        </button>
-      </div>
-
       {!anyApiReady && (
         <div className="border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
           Nenhuma chave real ativa detectada. Configure sua chave na aba Chaves de API no menu lateral para ativar a assistente.
@@ -258,6 +465,12 @@ export function AgentView({
                   }`}
                 >
                   <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+
+                  {msg.stepWarning && (
+                    <div className="mt-2.5 rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300">
+                      {msg.stepWarning}
+                    </div>
+                  )}
 
                   {/* Tool Execution Trace */}
                   {hasTraces && msg.traces && (
@@ -406,11 +619,24 @@ export function AgentView({
             );
           })}
 
-          {loading && (
-            <div className="flex items-start">
-              <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-[#111723] dark:text-slate-400">
-                soph_I.A está analisando os arquivos e executando ferramentas permitidas...
+          {(loading || resolvingId) && (
+            <div className="flex flex-wrap items-center gap-3 pl-1 text-[11px]">
+              <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
+                <span className="font-medium">{activityLabel}</span>
               </div>
+              {stepWarning && (
+                <span className="font-medium text-amber-700 dark:text-amber-300">
+                  {stepWarning}
+                </span>
+              )}
+            </div>
+          )}
+
+          {!loading && !resolvingId && listening && (
+            <div className="flex items-center gap-2 pl-1 text-[11px] text-red-600 dark:text-red-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse" />
+              <span className="font-medium">ouvindo...</span>
             </div>
           )}
 
@@ -420,12 +646,25 @@ export function AgentView({
 
       {/* Prompt composer */}
       <div className="border-t border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-[#0F1520]">
+        {voiceError && (
+          <div className="mx-auto mb-2 max-w-4xl text-[11px] text-red-600 dark:text-red-400">
+            {voiceError}
+          </div>
+        )}
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (listening) {
+              try {
+                recognitionRef.current?.stop();
+              } catch {
+                // ignore
+              }
+              setListening(false);
+            }
             sendPrompt();
           }}
-          className="mx-auto flex max-w-4xl items-end gap-3"
+          className="mx-auto flex max-w-4xl items-end gap-2.5"
         >
           <textarea
             rows={2}
@@ -434,12 +673,61 @@ export function AgentView({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
+                if (listening) {
+                  try {
+                    recognitionRef.current?.stop();
+                  } catch {
+                    // ignore
+                  }
+                  setListening(false);
+                }
                 sendPrompt();
               }
             }}
             placeholder="Peça à soph_I.A para encontrar, ler, editar, apagar arquivos ou rodar comandos CLI..."
             className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-100"
           />
+          <button
+            type="button"
+            onClick={toggleMicrophone}
+            title={listening ? 'Parar gravação de voz' : 'Falar usando o microfone'}
+            aria-label={listening ? 'Parar microfone' : 'Usar microfone'}
+            className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border transition-colors shrink-0 ${
+              listening
+                ? 'border-red-500 bg-red-500 text-white hover:bg-red-600'
+                : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !speakReplies;
+              setSpeakReplies(next);
+              if (!next) {
+                try {
+                  window.speechSynthesis?.cancel();
+                } catch {
+                  // ignore
+                }
+              }
+              try {
+                localStorage.setItem('sophia_speak_replies', String(next));
+              } catch {
+                // ignore
+              }
+            }}
+            title={speakReplies ? 'Desativar leitura em voz alta' : 'Ler respostas em voz alta'}
+            aria-label={speakReplies ? 'Silenciar respostas' : 'Ouvir respostas'}
+            className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border transition-colors shrink-0 ${
+              speakReplies
+                ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-[#0B0F17] dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            {speakReplies ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+          </button>
           <button
             type="submit"
             disabled={loading || !input.trim()}

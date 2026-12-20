@@ -9,9 +9,10 @@ import {
   Trash2,
   Sun,
   Moon,
-  Lock,
   Plus,
   MessageSquare,
+  Zap,
+  Layers,
 } from 'lucide-react';
 import type { ChatConversation, ChatMessage, SystemStatus } from './types';
 import { AgentView } from './components/AgentView';
@@ -27,6 +28,7 @@ type TabId = 'agent' | 'files' | 'mcp' | 'cli' | 'apikeys' | 'settings' | 'trash
 const CONVERSATIONS_STORAGE_KEY = 'sophia_conversations';
 const MAX_STORED_CONVERSATIONS = 20;
 const VISIBLE_RECENT_CONVERSATIONS = 5;
+const MAX_STEP_OPTIONS = [10, 20, 30, 40, 50, 60] as const;
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Bot }> = [
   { id: 'agent', label: 'Assistente IA', icon: Bot },
@@ -65,6 +67,22 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [iconFailed, setIconFailed] = useState(false);
+  const [tokenSaver, setTokenSaver] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('sophia_token_saver');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [maxSteps, setMaxSteps] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('sophia_max_steps'));
+      return MAX_STEP_OPTIONS.includes(saved as (typeof MAX_STEP_OPTIONS)[number]) ? saved : 20;
+    } catch {
+      return 20;
+    }
+  });
 
   const [conversations, setConversations] = useState<ChatConversation[]>(() =>
     loadStoredConversations()
@@ -169,24 +187,10 @@ export default function App() {
     }
   }, [darkMode]);
 
-  async function enableSafeLock() {
-    if (!status) return;
-    const locked = {
-      ...status.policy,
-      scopeMode: 'sandbox' as const,
-      capabilities: {
-        ...status.policy.capabilities,
-        createOrEditFile: 'ask' as const,
-        deleteFile: 'deny' as const,
-        runCli: 'deny' as const,
-      },
-    };
-    await fetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(locked),
-    });
-    loadStatus();
+  function formatWorkspaceShortName(fullPath?: string): string {
+    if (!fullPath) return 'pc-workspace';
+    const parts = fullPath.split(/[\\/]/).filter(Boolean);
+    return parts.pop() || fullPath;
   }
 
   function formatScopeLabel(mode?: string): string {
@@ -317,37 +321,95 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar Contract: Breadcrumb on left, concise controls on right */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 dark:border-slate-800 dark:bg-[#0F1520]">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium text-slate-900 dark:text-slate-200 whitespace-nowrap">
+        {/* Top Bar: Clean unified header */}
+        <header className="flex min-h-[56px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-2 dark:border-slate-800 dark:bg-[#0F1520]">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
               {NAV_ITEMS.find((n) => n.id === activeTab)?.label}
-            </span>
-            <span aria-hidden="true">/</span>
-            <span className="truncate font-mono">
-              {status?.workspaceRoot || 'pc-workspace'}
+            </h1>
+            <span
+              title={status?.workspaceRoot || 'pc-workspace'}
+              className="hidden sm:inline-flex max-w-[200px] items-center gap-1.5 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800/80 dark:text-slate-400"
+            >
+              <FolderOpen className="h-3 w-3 shrink-0 opacity-70" />
+              <span className="truncate">{formatWorkspaceShortName(status?.workspaceRoot)}</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {activeTab === 'agent' && (
+              <>
+                <div
+                  role="group"
+                  aria-label="Máximo de etapas por solicitação"
+                  title="Máximo de etapas por solicitação (aplica a partir da próxima mensagem)"
+                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80"
+                >
+                  <span className="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    <Layers className="h-3 w-3" />
+                    <span className="hidden md:inline">Etapas</span>
+                  </span>
+                  {MAX_STEP_OPTIONS.map((opt) => {
+                    const selected = maxSteps === opt;
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => {
+                          setMaxSteps(opt);
+                          try {
+                            localStorage.setItem('sophia_max_steps', String(opt));
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className={`h-6 min-w-[28px] rounded-md px-2 text-[11px] font-semibold tabular-nums transition-all ${
+                          selected
+                            ? 'bg-white text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !tokenSaver;
+                    setTokenSaver(next);
+                    try {
+                      localStorage.setItem('sophia_token_saver', String(next));
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  title="Leitura fatiada por linhas, compactação de resultados antigos, filtro dinâmico de ferramentas e economia de raciocínio"
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    tokenSaver
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>Economia {tokenSaver ? 'Ativa' : 'Off'}</span>
+                </button>
+
+                <span className="hidden sm:block h-5 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => setDarkMode((v) => !v)}
               aria-label="Alternar tema claro ou escuro"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              title={darkMode ? 'Mudar para tema claro' : 'Mudar para tema escuro'}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
               {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               <span>{darkMode ? 'Claro' : 'Escuro'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={enableSafeLock}
-              title="Restringe imediatamente para modo seguro (bloqueia exclusão e CLI)"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white whitespace-nowrap shrink-0"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              <span>Trava segura</span>
             </button>
           </div>
         </header>
@@ -360,6 +422,8 @@ export default function App() {
               primaryKey={status.primaryKey}
               vaultKeys={status.vaultKeys}
               messages={activeMessages}
+              tokenSaver={tokenSaver}
+              maxSteps={maxSteps}
               onMessagesChange={handleMessagesChange}
               onWorkspaceMutated={loadStatus}
             />
