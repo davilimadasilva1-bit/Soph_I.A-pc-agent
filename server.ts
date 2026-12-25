@@ -68,8 +68,10 @@ import {
   startUpdateDownload,
 } from './server/updater.ts';
 import {
+  discoverLocalEngines,
   discoverLocalGgufModels,
   getLocalLlmStatus,
+  importLocalEngine,
   installEmbeddedEngine,
   maybeAutoStartLocalLlm,
   saveLocalLlmConfig,
@@ -926,6 +928,34 @@ app.get('/api/local-llm/discover', (_req: Request, res: Response) => {
   } catch (err: unknown) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Erro ao procurar modelos .gguf no PC.',
+    });
+  }
+});
+
+app.get('/api/local-llm/discover-engine', (_req: Request, res: Response) => {
+  try {
+    const engines = discoverLocalEngines();
+    res.json({ engines });
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao procurar o motor local no PC.',
+    });
+  }
+});
+
+app.post('/api/local-llm/import-engine', async (req: Request, res: Response) => {
+  try {
+    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath : '';
+    const status = await importLocalEngine(filePath);
+    if (status.phase === 'error') {
+      res.status(400).json(status);
+      return;
+    }
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      error: err instanceof Error ? err.message : 'Erro ao importar motor local.',
     });
   }
 });

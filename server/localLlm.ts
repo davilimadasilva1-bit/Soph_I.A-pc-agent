@@ -7,6 +7,7 @@ import { Readable } from 'stream';
 import type {
   LocalLlmBackend,
   LocalLlmConfig,
+  LocalLlmDiscoveredEngine,
   LocalLlmDiscoveredModel,
   LocalLlmPhase,
   LocalLlmStatus,
@@ -23,6 +24,7 @@ const MAX_LOGS = 40;
 
 export const DEFAULT_LOCAL_LLM_CONFIG: LocalLlmConfig = {
   modelPath: '',
+  enginePath: '',
   hfRepo: 'nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF:Q4_K_M',
   useHfFallback: false,
   modelAlias: 'nvidia/nemotron-3-nano-4b',
@@ -106,6 +108,7 @@ function normalizeConfig(input: Partial<LocalLlmConfig>): LocalLlmConfig {
 
   return {
     modelPath: String(input.modelPath ?? '').trim(),
+    enginePath: String(input.enginePath ?? '').trim(),
     hfRepo: String(input.hfRepo || DEFAULT_LOCAL_LLM_CONFIG.hfRepo).trim(),
     useHfFallback: Boolean(input.useHfFallback),
     modelAlias: String(input.modelAlias || DEFAULT_LOCAL_LLM_CONFIG.modelAlias).trim(),
@@ -174,9 +177,22 @@ function findInSystemPath(binaryName: string): string | null {
   return null;
 }
 
+function getEngineBinaryNames(): string[] {
+  return process.platform === 'win32' ? ['llama-server.exe'] : ['llama-server'];
+}
+
 export function findEngineBinary(): string | null {
-  const names =
-    process.platform === 'win32' ? ['llama-server.exe'] : ['llama-server'];
+  const cfg = loadLocalLlmConfig();
+  if (cfg.enginePath) {
+    try {
+      if (fs.existsSync(cfg.enginePath) && fs.statSync(cfg.enginePath).isFile()) {
+        return cfg.enginePath;
+      }
+    } catch {
+      // fall through to embedded/PATH lookup
+    }
+  }
+  const names = getEngineBinaryNames();
   const embedded = findFileRecursive(ENGINE_DIR, names, 4);
   if (embedded) return embedded;
   return findInSystemPath(names[0]);
@@ -195,6 +211,7 @@ export function getLocalLlmStatus(): LocalLlmStatus {
   const config = loadLocalLlmConfig();
   const binaryPath = findEngineBinary();
   const meta = readEngineMeta();
+  const usingCustomEngine = Boolean(config.enginePath && binaryPath === config.enginePath);
   const downloadPercent =
     downloadTotalBytes && downloadTotalBytes > 0
       ? Math.min(100, Math.round((downloadBytes / downloadTotalBytes) * 100))
@@ -205,8 +222,10 @@ export function getLocalLlmStatus(): LocalLlmStatus {
     config,
     engineInstalled: Boolean(binaryPath),
     engineBinaryPath: binaryPath || undefined,
-    engineVersion: meta?.version,
-    engineBackend: meta?.backend || (binaryPath && !meta ? 'sistema (PATH)' : undefined),
+    engineVersion: usingCustomEngine ? path.basename(binaryPath!) : meta?.version,
+    engineBackend: usingCustomEngine
+      ? 'arquivo local'
+      : meta?.backend || (binaryPath && !meta ? 'sistema (PATH)' : undefined),
     runningPort,
     endpointUrl:
       runningPort && phase === 'running'
@@ -225,14 +244,27 @@ export function getLocalLlmStatus(): LocalLlmStatus {
   };
 }
 
+function getCommonScanRoots(): Array<{ dir: string; source: string; depth: number }> {
+  const home = os.homedir();
+  return [
+    { dir: DEFAULT_WORKSPACE_ROOT, source: 'Workspace', depth: 4 },
+    { dir: path.join(home, 'Downloads'), source: 'Downloads', depth: 3 },
+    { dir: path.join(home, 'Documents'), source: 'Documentos', depth: 4 },
+    { dir: path.join(home, 'Documentos'), source: 'Documentos', depth: 4 },
+    { dir: path.join(home, 'OneDrive', 'Documents'), source: 'Documentos', depth: 4 },
+    { dir: path.join(home, 'OneDrive', 'Documentos'), source: 'Documentos', depth: 4 },
+    { dir: path.join(home, 'Desktop'), source: 'Área de Trabalho', depth: 3 },
+    { dir: path.join(home, 'OneDrive', 'Desktop'), source: 'Área de Trabalho', depth: 3 },
+    { dir: path.join(home, 'Área de Trabalho'), source: 'Área de Trabalho', depth: 3 },
+  ];
+}
+
 export function discoverLocalGgufModels(): LocalLlmDiscoveredModel[] {
   const home = os.homedir();
   const roots: Array<{ dir: string; source: string; depth: number }> = [
-    { dir: path.join(DEFAULT_WORKSPACE_ROOT, 'models'), source: 'Workspace', depth: 4 },
+    ...getCommonScanRoots(),
     { dir: path.join(home, '.lmstudio', 'models'), source: 'LM Studio', depth: 5 },
     { dir: path.join(home, '.cache', 'lm-studio', 'models'), source: 'LM Studio', depth: 5 },
-    { dir: path.join(home, 'Downloads'), source: 'Downloads', depth: 3 },
-    { dir: path.join(home, 'Documents'), source: 'Documentos', depth: 3 },
   ];
 
   const seen = new Set<string>();
@@ -284,6 +316,165 @@ export function discoverLocalGgufModels(): LocalLlmDiscoveredModel[] {
   return found.slice(0, 60);
 }
 
+export function discoverLocalEngines(): LocalLlmDiscoveredEngine[] {
+  const roots: Array<{ dir: string; source: string; depth: number }> = [
+    ...getCommonScanRoots(),
+    { dir: path.join(CONFIG_DIR, 'downloads'), source: 'soph_I.A', depth: 3 },
+  ];
+
+  const engineDirLower = path.resolve(ENGINE_DIR).toLowerCase();
+  const seen = new Set<string>();
+  const found: LocalLlmDiscoveredEngine[] = [];
+
+  const scan = (dir: string, source: string, depth: number) => {
+    if (depth < 0 || !fs.existsSync(dir)) return;
+    if (path.resolve(dir).toLowerCase() === engineDirLower) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        scan(full, source, depth - 1);
+      } else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        const isBinary =
+          lower === 'llama-server.exe' || lower === 'llama-server';
+        const isArchive =
+          /llama.*\.(zip|tar\.gz|tgz)$/i.test(entry.name) &&
+          !/^cudart-/i.test(entry.name);
+        if (!isBinary && !isArchive) continue;
+
+        const key = full.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        let sizeBytes = 0;
+        try {
+          sizeBytes = fs.statSync(full).size;
+        } catch {
+          // ignore
+        }
+        found.push({
+          name: entry.name,
+          path: full,
+          kind: isBinary ? 'binary' : 'archive',
+          sizeBytes,
+          source,
+        });
+      }
+    }
+  };
+
+  for (const r of roots) {
+    scan(r.dir, r.source, r.depth);
+  }
+
+  found.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'binary' ? -1 : 1;
+    return b.sizeBytes - a.sizeBytes;
+  });
+
+  return found.slice(0, 40);
+}
+
+export async function importLocalEngine(rawFilePath: string): Promise<LocalLlmStatus> {
+  if (phase === 'installing_engine') {
+    throw new Error('Aguarde a instalação atual do motor terminar.');
+  }
+  const trimmed = String(rawFilePath || '').trim();
+  if (!trimmed) {
+    throw new Error('Informe o caminho do arquivo do motor local.');
+  }
+  const resolved = path.resolve(trimmed);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new Error(`Arquivo não encontrado: ${resolved}`);
+  }
+
+  const baseName = path.basename(resolved);
+  const lower = baseName.toLowerCase();
+  const isArchive = /\.(zip|tar\.gz|tgz)$/i.test(lower);
+  const isBinary = lower.endsWith('.exe') || lower === 'llama-server';
+
+  if (!isArchive && !isBinary) {
+    throw new Error(
+      'Selecione o executável llama-server.exe (ou llama-server) ou um pacote .zip / .tar.gz / .tgz.'
+    );
+  }
+
+  ensureDirs();
+  if (childProc) {
+    await stopLocalLlm();
+  }
+
+  if (isArchive) {
+    phase = 'installing_engine';
+    statusError = undefined;
+    statusMessage = `Extraindo ${baseName}...`;
+    downloadBytes = 0;
+    downloadTotalBytes = null;
+    logRing = [];
+    pushLog(`Importando pacote local: ${resolved}`);
+
+    try {
+      await extractArchive(resolved, ENGINE_DIR);
+      const foundBin = findFileRecursive(ENGINE_DIR, getEngineBinaryNames(), 4);
+      if (!foundBin) {
+        throw new Error(
+          'O executável llama-server não foi encontrado dentro deste pacote.'
+        );
+      }
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(foundBin, 0o755);
+        } catch {
+          // ignore
+        }
+      }
+      saveLocalLlmConfig({ enginePath: '' });
+      const meta: EngineMeta = {
+        version: baseName,
+        backend: 'arquivo local',
+        assetName: baseName,
+        installedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(ENGINE_META_FILE, JSON.stringify(meta, null, 2), 'utf-8');
+
+      phase = 'stopped';
+      statusError = undefined;
+      statusMessage = `Motor local importado (${baseName}).`;
+      pushLog(statusMessage);
+      return getLocalLlmStatus();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erro ao extrair motor local.';
+      phase = 'error';
+      statusError = msg;
+      statusMessage = undefined;
+      pushLog(`Erro: ${msg}`);
+      return getLocalLlmStatus();
+    }
+  }
+
+  // Direct binary selection (llama-server.exe / llama-server)
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(resolved, 0o755);
+    } catch {
+      // ignore read-only permission error
+    }
+  }
+  saveLocalLlmConfig({ enginePath: resolved });
+  phase = 'stopped';
+  statusError = undefined;
+  statusMessage = `Motor local selecionado: ${baseName}`;
+  pushLog(statusMessage);
+  return getLocalLlmStatus();
+}
+
 interface GitHubAsset {
   name: string;
   browser_download_url: string;
@@ -295,11 +486,19 @@ interface GitHubRelease {
   assets?: GitHubAsset[];
 }
 
+const FALLBACK_LLAMA_TAG = 'b13710';
+
 function pickLlamaCppAsset(
   assets: GitHubAsset[],
   backend: LocalLlmBackend
 ): { asset: GitHubAsset; resolvedBackend: string } | null {
-  const archives = assets.filter((a) => /\.(zip|tar\.gz|tgz)$/i.test(a.name));
+  const archives = assets.filter(
+    (a) =>
+      /\.(zip|tar\.gz|tgz)$/i.test(a.name) &&
+      !/^cudart-/i.test(a.name) &&
+      !/xcframework/i.test(a.name) &&
+      !/-ui\./i.test(a.name)
+  );
   const match = (re: RegExp) => archives.find((a) => re.test(a.name));
 
   if (process.platform === 'win32') {
@@ -337,6 +536,163 @@ function pickLlamaCppAsset(
   }
 
   return null;
+}
+
+function buildDirectFallbackAsset(
+  tag: string,
+  backend: LocalLlmBackend
+): { asset: GitHubAsset; resolvedBackend: string } | null {
+  const base = `https://github.com/ggml-org/llama.cpp/releases/download/${tag}`;
+  if (process.platform === 'win32') {
+    if (process.arch === 'arm64') {
+      const name = `llama-${tag}-bin-win-cpu-arm64.zip`;
+      return { asset: { name, browser_download_url: `${base}/${name}` }, resolvedBackend: 'cpu' };
+    }
+    const resolvedBackend = backend === 'vulkan' ? 'vulkan' : 'cpu';
+    const name = `llama-${tag}-bin-win-${resolvedBackend}-x64.zip`;
+    return { asset: { name, browser_download_url: `${base}/${name}` }, resolvedBackend };
+  }
+  if (process.platform === 'darwin') {
+    const archName = process.arch === 'arm64' ? 'arm64' : 'x64';
+    const name = `llama-${tag}-bin-macos-${archName}.tar.gz`;
+    return {
+      asset: { name, browser_download_url: `${base}/${name}` },
+      resolvedBackend: process.arch === 'arm64' ? 'metal' : 'cpu',
+    };
+  }
+  if (process.platform === 'linux') {
+    const isVulkan = backend === 'vulkan';
+    const name = isVulkan
+      ? `llama-${tag}-bin-ubuntu-vulkan-x64.tar.gz`
+      : `llama-${tag}-bin-ubuntu-x64.tar.gz`;
+    return {
+      asset: { name, browser_download_url: `${base}/${name}` },
+      resolvedBackend: isVulkan ? 'vulkan' : 'cpu',
+    };
+  }
+  return null;
+}
+
+async function fetchTextWithTimeout(url: string, timeoutMs = 15000): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 soph_I.A-local-llm',
+        Accept: 'text/html,text/plain,*/*',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveAssetsFromExpandedHtml(tag: string): Promise<GitHubAsset[]> {
+  const html = await fetchTextWithTimeout(
+    `https://github.com/ggml-org/llama.cpp/releases/expanded_assets/${encodeURIComponent(tag)}`,
+    15000
+  );
+  const assets: GitHubAsset[] = [];
+  const seen = new Set<string>();
+  const re = /\/ggml-org\/llama\.cpp\/releases\/download\/([^"'\s<>]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    const relPath = m[1];
+    const url = `https://github.com/ggml-org/llama.cpp/releases/download/${relPath}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const name = decodeURIComponent(relPath.split('/').pop() || '');
+    if (name) {
+      assets.push({ name, browser_download_url: url });
+    }
+  }
+  return assets;
+}
+
+async function resolveLlamaCppRelease(
+  backend: LocalLlmBackend
+): Promise<{ tag: string; picked: { asset: GitHubAsset; resolvedBackend: string } }> {
+  const candidateTags: string[] = [];
+
+  // 1) Parse github.com/ggml-org/llama.cpp/releases HTML (bypasses api.github.com 403 rate limits)
+  try {
+    const html = await fetchTextWithTimeout(
+      'https://github.com/ggml-org/llama.cpp/releases',
+      15000
+    );
+    const tagSet = new Set<number>();
+    const re = /\/ggml-org\/llama\.cpp\/releases\/tag\/b(\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n)) tagSet.add(n);
+    }
+    const sorted = Array.from(tagSet).sort((a, b) => b - a);
+    for (const n of sorted.slice(0, 3)) {
+      candidateTags.push(`b${n}`);
+    }
+  } catch (err) {
+    pushLog(
+      `Aviso: falha ao listar releases HTML (${err instanceof Error ? err.message : String(err)}).`
+    );
+  }
+
+  // 2) Fallback: check pinned latest nightly-tag.txt pointer if available
+  if (candidateTags.length === 0) {
+    try {
+      const latestHtml = await fetchTextWithTimeout(
+        'https://github.com/ggml-org/llama.cpp/releases/latest',
+        12000
+      );
+      const tagMatch = latestHtml.match(/\/releases\/download\/([^/]+)\/nightly-tag\.txt/);
+      if (tagMatch?.[1]) {
+        const ptr = (
+          await fetchTextWithTimeout(
+            `https://github.com/ggml-org/llama.cpp/releases/download/${tagMatch[1]}/nightly-tag.txt`,
+            10000
+          )
+        ).trim();
+        if (/^b\d+$/.test(ptr)) {
+          candidateTags.push(ptr);
+        }
+      }
+    } catch {
+      // continue to verified fallback tag
+    }
+  }
+
+  // 3) Guaranteed fallback to last verified build tag
+  if (!candidateTags.includes(FALLBACK_LLAMA_TAG)) {
+    candidateTags.push(FALLBACK_LLAMA_TAG);
+  }
+
+  // Inspect expanded_assets HTML for each candidate tag (no API quota!)
+  for (const tag of candidateTags) {
+    try {
+      const assets = await resolveAssetsFromExpandedHtml(tag);
+      const picked = pickLlamaCppAsset(assets, backend);
+      if (picked) {
+        return { tag, picked };
+      }
+    } catch {
+      // try direct URL or next tag
+    }
+    const direct = buildDirectFallbackAsset(tag, backend);
+    if (direct) {
+      return { tag, picked: direct };
+    }
+  }
+
+  throw new Error(
+    `Nenhum binário pré-compilado encontrado para ${process.platform}/${process.arch}.`
+  );
 }
 
 function execFileAsync(cmd: string, args: string[]): Promise<void> {
@@ -385,12 +741,15 @@ export async function installEmbeddedEngine(
     const cfg = loadLocalLlmConfig();
     const backend: LocalLlmBackend = requestedBackend || cfg.backend;
     if (requestedBackend) {
-      saveLocalLlmConfig({ backend: requestedBackend });
+      saveLocalLlmConfig({
+        backend: requestedBackend,
+        ...(requestedBackend === 'cpu' ? { gpuLayers: 0 } : {}),
+      });
     }
 
     phase = 'installing_engine';
     statusError = undefined;
-    statusMessage = 'Consultando versão mais recente do llama.cpp...';
+    statusMessage = 'Localizando versão mais recente do llama-server...';
     downloadBytes = 0;
     downloadTotalBytes = null;
     logRing = [];
@@ -398,35 +757,17 @@ export async function installEmbeddedEngine(
     const tmpArchive = path.join(LOCAL_LLM_DIR, 'engine-download.tmp');
 
     try {
-      const relRes = await fetch(
-        'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest',
-        {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'soph_I.A-local-llm',
-          },
-        }
-      );
-      if (!relRes.ok) {
-        throw new Error(`Falha ao consultar GitHub (HTTP ${relRes.status}).`);
-      }
-      const release = (await relRes.json()) as GitHubRelease;
-      const assets = Array.isArray(release.assets) ? release.assets : [];
-      const picked = pickLlamaCppAsset(assets, backend);
-      if (!picked) {
-        throw new Error(
-          `Nenhum binário pré-compilado encontrado para ${process.platform}/${process.arch}.`
-        );
-      }
+      const { tag, picked } = await resolveLlamaCppRelease(backend);
 
       const ext = picked.asset.name.toLowerCase().endsWith('.zip') ? '.zip' : '.tar.gz';
       const archivePath = path.join(LOCAL_LLM_DIR, `llama-engine${ext}`);
 
       statusMessage = `Baixando ${picked.asset.name}...`;
-      pushLog(`Baixando motor ${release.tag_name || 'latest'}: ${picked.asset.name}`);
+      pushLog(`Baixando motor ${tag}: ${picked.asset.name}`);
 
       const dlRes = await fetch(picked.asset.browser_download_url, {
-        headers: { 'User-Agent': 'soph_I.A-local-llm' },
+        headers: { 'User-Agent': 'Mozilla/5.0 soph_I.A-local-llm' },
+        redirect: 'follow',
       });
       if (!dlRes.ok || !dlRes.body) {
         throw new Error(`Falha ao baixar motor (HTTP ${dlRes.status}).`);
@@ -468,7 +809,7 @@ export async function installEmbeddedEngine(
         // ignore cleanup error
       }
 
-      const foundBin = findEngineBinary();
+      const foundBin = findFileRecursive(ENGINE_DIR, getEngineBinaryNames(), 4);
       if (!foundBin) {
         throw new Error('O executável llama-server não foi encontrado após a extração.');
       }
@@ -481,8 +822,9 @@ export async function installEmbeddedEngine(
         }
       }
 
+      saveLocalLlmConfig({ enginePath: '' });
       const meta: EngineMeta = {
-        version: release.tag_name || 'latest',
+        version: tag,
         backend: picked.resolvedBackend,
         assetName: picked.asset.name,
         installedAt: new Date().toISOString(),

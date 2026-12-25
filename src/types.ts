@@ -446,6 +446,7 @@ export type LocalLlmPhase =
 
 export interface LocalLlmConfig {
   modelPath: string;
+  enginePath?: string;
   hfRepo: string;
   useHfFallback: boolean;
   modelAlias: string;
@@ -455,6 +456,14 @@ export interface LocalLlmConfig {
   backend: LocalLlmBackend;
   autoStart: boolean;
   activateInVault: boolean;
+}
+
+export interface LocalLlmDiscoveredEngine {
+  name: string;
+  path: string;
+  kind: 'binary' | 'archive';
+  sizeBytes: number;
+  source: string;
 }
 
 export interface LocalLlmDiscoveredModel {
@@ -491,6 +500,7 @@ export interface SophiaDesktopBridge {
   platform: string;
   pickFolder: () => Promise<string | null>;
   pickGgufFile?: () => Promise<string | null>;
+  pickEngineFile?: () => Promise<string | null>;
   notify?: (title: string, body: string) => Promise<boolean>;
   openExternal?: (url: string) => Promise<boolean>;
   quitForUpdate?: () => Promise<boolean>;

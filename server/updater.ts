@@ -131,13 +131,34 @@ async function fetchGitHubWithSafeRedirects(
 ): Promise<Response> {
   let currentUrl = assertSafeGitHubUrl(startUrl).toString();
   for (let hop = 0; hop <= maxHops; hop += 1) {
-    const res = await fetch(currentUrl, {
-      headers,
-      redirect: 'manual',
-      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
-    });
+    const controller = timeoutMs ? new AbortController() : null;
+    const timer =
+      controller && timeoutMs
+        ? setTimeout(() => controller.abort(new Error('Tempo limite ao acessar o GitHub.')), timeoutMs)
+        : null;
+    let res: Response;
+    try {
+      res = await fetch(currentUrl, {
+        headers,
+        redirect: 'manual',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      if (controller?.signal.aborted) {
+        throw new Error('Tempo limite ao acessar o GitHub. Verifique sua conexão com a internet.');
+      }
+      throw err;
+    }
+    if (timer) clearTimeout(timer);
+
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel failure
+      }
       if (!location) {
         throw new Error('Redirecionamento inválido do GitHub.');
       }

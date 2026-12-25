@@ -15,6 +15,7 @@ import {
 import type {
   LocalLlmBackend,
   LocalLlmConfig,
+  LocalLlmDiscoveredEngine,
   LocalLlmDiscoveredModel,
   LocalLlmStatus,
 } from '../types';
@@ -34,7 +35,11 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
   const [status, setStatus] = useState<LocalLlmStatus | null>(null);
   const [draft, setDraft] = useState<LocalLlmConfig | null>(null);
   const [discovered, setDiscovered] = useState<LocalLlmDiscoveredModel[]>([]);
+  const [discoveredEngines, setDiscoveredEngines] = useState<LocalLlmDiscoveredEngine[]>([]);
+  const [enginePathInput, setEnginePathInput] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanningEngines, setScanningEngines] = useState(false);
+  const [importingEngine, setImportingEngine] = useState(false);
   const [busy, setBusy] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -75,9 +80,24 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
     }
   }, []);
 
+  const scanEngines = useCallback(async () => {
+    setScanningEngines(true);
+    try {
+      const res = await fetch('/api/local-llm/discover-engine');
+      if (!res.ok) return;
+      const data = (await res.json()) as { engines?: LocalLlmDiscoveredEngine[] };
+      setDiscoveredEngines(data.engines || []);
+    } catch {
+      // ignore
+    } finally {
+      setScanningEngines(false);
+    }
+  }, []);
+
   useEffect(() => {
     void fetchStatus(true);
     void scanModels();
+    void scanEngines();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -121,6 +141,52 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
     const chosen = await picker();
     if (chosen) {
       await savePatch({ modelPath: chosen, useHfFallback: false });
+    }
+  }
+
+  async function handleImportEngine(filePath: string) {
+    const trimmed = filePath.trim();
+    if (!trimmed) {
+      setLocalError('Informe o caminho do arquivo llama-server.exe ou do pacote .zip.');
+      return;
+    }
+    setLocalError(null);
+    setImportingEngine(true);
+    try {
+      const res = await fetch('/api/local-llm/import-engine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: trimmed }),
+      });
+      const data = (await res.json()) as LocalLlmStatus;
+      setStatus(data);
+      if (data.config) {
+        setDraft(data.config);
+      }
+      if (!res.ok || data.phase === 'error') {
+        setLocalError(data.error || 'Não foi possível usar este arquivo de motor.');
+      } else {
+        setEnginePathInput('');
+      }
+    } catch (err: unknown) {
+      setLocalError(err instanceof Error ? err.message : 'Erro ao importar motor local.');
+    } finally {
+      setImportingEngine(false);
+    }
+  }
+
+  async function handlePickEngineFile() {
+    setLocalError(null);
+    const picker = window.sophiaDesktop?.pickEngineFile || window.kernoDesktop?.pickEngineFile;
+    if (!picker) {
+      setLocalError(
+        'No navegador web, cole o caminho do llama-server.exe (ou .zip) no campo abaixo ou clique em "Procurar no PC". No aplicativo Windows (.exe), o seletor abre o Explorer.'
+      );
+      return;
+    }
+    const chosen = await picker();
+    if (chosen) {
+      await handleImportEngine(chosen);
     }
   }
 
@@ -272,21 +338,24 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
 
       {/* Step 1: Embedded Engine Installer */}
       {!status?.engineInstalled && (
-        <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-[#0B0F17]">
+        <div className="mt-4 space-y-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-[#0B0F17]">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                1. Baixar motor embutido (llama-server oficial)
+                1. Motor embutido (llama-server oficial)
               </div>
               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                Baixado uma única vez para dentro da pasta da soph_I.A. Suporta GPU Vulkan (AMD/Intel/NVIDIA) ou CPU.
+                Baixe automaticamente ou selecione o arquivo llama-server.exe / .zip que você já baixou no PC.
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <select
                 value={draft?.backend || 'vulkan'}
-                onChange={(e) => savePatch({ backend: e.target.value as LocalLlmBackend })}
-                disabled={phase === 'installing_engine'}
+                onChange={(e) => {
+                  const b = e.target.value as LocalLlmBackend;
+                  void savePatch({ backend: b, gpuLayers: b === 'cpu' ? 0 : 99 });
+                }}
+                disabled={phase === 'installing_engine' || importingEngine}
                 className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-[#111723] dark:text-slate-200"
               >
                 <option value="vulkan">GPU (Vulkan)</option>
@@ -294,7 +363,7 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
               </select>
               <button
                 type="button"
-                disabled={phase === 'installing_engine' || status?.supportsEngineDownload === false}
+                disabled={phase === 'installing_engine' || importingEngine || status?.supportsEngineDownload === false}
                 onClick={handleInstallEngine}
                 className="inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap"
               >
@@ -305,11 +374,84 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
                 )}
                 Baixar motor embutido
               </button>
+              <button
+                type="button"
+                disabled={phase === 'installing_engine' || importingEngine}
+                onClick={handlePickEngineFile}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-[#111723] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                {importingEngine ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5" />
+                )}
+                Escolher no PC
+              </button>
+              <button
+                type="button"
+                disabled={phase === 'installing_engine' || importingEngine || scanningEngines}
+                onClick={scanEngines}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-[#111723] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                {scanningEngines ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5" />
+                )}
+                Procurar no PC
+              </button>
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={enginePathInput}
+              onChange={(e) => setEnginePathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && enginePathInput.trim()) {
+                  void handleImportEngine(enginePathInput);
+                }
+              }}
+              placeholder="Ou cole o caminho: C:\...\llama-server.exe ou llama-*.zip"
+              className="min-w-[220px] flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-[#111723] dark:text-slate-100"
+            />
+            <button
+              type="button"
+              disabled={!enginePathInput.trim() || importingEngine || phase === 'installing_engine'}
+              onClick={() => handleImportEngine(enginePathInput)}
+              className="inline-flex h-8 items-center rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-[#111723] dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              Usar
+            </button>
+          </div>
+
+          {discoveredEngines.length > 0 && (
+            <div className="space-y-1 rounded-md border border-slate-200/80 bg-white p-2 dark:border-slate-800 dark:bg-[#111723]">
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Motores encontrados no seu PC:
+              </div>
+              <div className="max-h-28 space-y-1 overflow-y-auto">
+                {discoveredEngines.map((eng) => (
+                  <button
+                    key={eng.path}
+                    type="button"
+                    disabled={importingEngine || phase === 'installing_engine'}
+                    onClick={() => handleImportEngine(eng.path)}
+                    className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[11px] text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <span className="truncate font-mono">{eng.name}</span>
+                    <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                      {eng.source} · {eng.kind === 'binary' ? 'executável' : 'pacote'} · {formatBytes(eng.sizeBytes)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {phase === 'installing_engine' && (
-            <div className="mt-3">
+            <div>
               <div className="mb-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                 <span>{status?.message || 'Baixando...'}</span>
                 <span className="tabular-nums">
@@ -529,18 +671,28 @@ export function LocalModelCard({ onActivated }: LocalModelCardProps) {
                 </select>
               </div>
               {status?.engineInstalled && (
-                <div className="col-span-2 flex items-center justify-between border-t border-slate-200 pt-2 sm:col-span-4 dark:border-slate-800">
-                  <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2 sm:col-span-4 dark:border-slate-800">
+                  <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
                     {status.engineBinaryPath}
                   </span>
-                  <button
-                    type="button"
-                    disabled={phase === 'installing_engine'}
-                    onClick={handleInstallEngine}
-                    className="shrink-0 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
-                  >
-                    Reinstalar / Atualizar motor
-                  </button>
+                  <div className="flex shrink-0 items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={phase === 'installing_engine' || importingEngine}
+                      onClick={handlePickEngineFile}
+                      className="text-[11px] font-medium text-slate-600 hover:underline dark:text-slate-300"
+                    >
+                      Trocar motor no PC
+                    </button>
+                    <button
+                      type="button"
+                      disabled={phase === 'installing_engine' || importingEngine}
+                      onClick={handleInstallEngine}
+                      className="text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                    >
+                      Reinstalar / Atualizar motor
+                    </button>
+                  </div>
                 </div>
               )}
               {status?.logs && status.logs.length > 0 && (

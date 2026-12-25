@@ -36,14 +36,18 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
   const didInitialCheckRef = useRef(false);
 
   const fetchStatus = useCallback(async (): Promise<UpdateStatus | null> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
     try {
-      const res = await fetch('/api/updates/status');
+      const res = await fetch('/api/updates/status', { signal: controller.signal });
       if (!res.ok) return null;
       const data = (await res.json()) as UpdateStatus;
       setStatus(data);
       return data;
     } catch {
       return null;
+    } finally {
+      window.clearTimeout(timer);
     }
   }, []);
 
@@ -83,11 +87,14 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
     setLocalError(null);
     setLocalNotice(null);
     autoInstallTriggeredRef.current = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
     try {
       const res = await fetch('/api/updates/check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(customRepo ? { repo: customRepo } : {}),
+        signal: controller.signal,
       });
       const data = (await res.json()) as UpdateStatus & { error?: string };
       if (!res.ok) {
@@ -99,9 +106,16 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
         setRepoInput(data.repo);
       }
       setEditingRepo(data.phase === 'unconfigured');
-    } catch {
-      setLocalError('Erro de rede ao consultar o GitHub.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setLocalError(
+          'A consulta ao GitHub demorou demais. Verifique sua internet ou se esta versão do .exe está desatualizada.'
+        );
+      } else {
+        setLocalError('Erro de rede ao consultar o GitHub.');
+      }
     } finally {
+      window.clearTimeout(timer);
       setBusy(false);
     }
   }, []);
