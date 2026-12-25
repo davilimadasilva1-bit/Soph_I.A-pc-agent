@@ -15,21 +15,6 @@ import type {
   PermissionPolicy,
 } from '../types';
 
-declare global {
-  interface Window {
-    sophiaDesktop?: {
-      isElectron: boolean;
-      platform: string;
-      pickFolder: () => Promise<string | null>;
-    };
-    kernoDesktop?: {
-      isElectron: boolean;
-      platform: string;
-      pickFolder: () => Promise<string | null>;
-    };
-  }
-}
-
 interface SettingsViewProps {
   onPolicyUpdated: () => void;
 }

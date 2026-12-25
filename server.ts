@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -47,12 +48,25 @@ import {
 } from './server/filesystem.ts';
 import { executeCliCommandSafe } from './server/cli.ts';
 import { resolvePendingApproval, runAgentChat, testVaultApiConnection } from './server/agent.ts';
-import { getCapabilityDecision } from './server/policy.ts';
+import { getCapabilityDecision, resolveTargetPath } from './server/policy.ts';
 import {
   disconnectAllExternalMcpServers,
   disconnectExternalMcpServer,
   syncExternalMcpServer,
 } from './server/mcpClient.ts';
+import {
+  clearCompletedDownloads,
+  listAllDownloads,
+  removeDownloadRecord,
+} from './server/webBrowser.ts';
+import {
+  checkForUpdates,
+  getUpdateStatus,
+  getVerifiedInstallerPath,
+  installDownloadedUpdate,
+  saveUpdateRepo,
+  startUpdateDownload,
+} from './server/updater.ts';
 
 ensureInitialized();
 
@@ -281,6 +295,41 @@ app.get('/api/files/read', (req: Request, res: Response) => {
   }
 });
 
+app.get('/api/files/download', (req: Request, res: Response) => {
+  try {
+    const target = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!target) {
+      res.status(400).json({ error: 'Parâmetro path é obrigatório.' });
+      return;
+    }
+    const policy = loadPolicy();
+    const check = resolveTargetPath(target, policy);
+    if (!check.ok) {
+      res.status(403).json({ error: check.reason || 'Acesso ao arquivo negado.' });
+      return;
+    }
+    if (!fs.existsSync(check.resolvedPath)) {
+      res.status(404).json({ error: 'Arquivo não encontrado.' });
+      return;
+    }
+    const stat = fs.statSync(check.resolvedPath);
+    if (stat.isDirectory()) {
+      res.status(400).json({ error: 'Não é possível baixar uma pasta diretamente.' });
+      return;
+    }
+    appendAuditLog({
+      actor: 'user',
+      action: 'download_file',
+      target: check.resolvedPath,
+      status: 'allowed',
+      detail: `Download iniciado (${stat.size} bytes)`,
+    });
+    res.download(check.resolvedPath, path.basename(check.resolvedPath));
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao baixar arquivo.' });
+  }
+});
+
 app.post('/api/files/write', (req: Request, res: Response) => {
   try {
     const { path: target, content } = req.body as { path?: string; content?: string };
@@ -329,6 +378,139 @@ app.get('/api/files/search', (req: Request, res: Response) => {
 // Trash Recovery APIs
 app.get('/api/trash', (_req: Request, res: Response) => {
   res.json({ items: loadTrashItems() });
+});
+
+// AI Downloads APIs
+app.get('/api/downloads', (_req: Request, res: Response) => {
+  const items = listAllDownloads();
+  const activeCount = items.filter((d) => d.status === 'downloading').length;
+  res.json({ items, activeCount });
+});
+
+app.delete('/api/downloads/:id', (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  if (!id) {
+    res.status(400).json({ error: 'ID do download é obrigatório.' });
+    return;
+  }
+  removeDownloadRecord(id);
+  res.json({ ok: true });
+});
+
+app.post('/api/downloads/clear', (_req: Request, res: Response) => {
+  clearCompletedDownloads();
+  res.json({ ok: true });
+});
+
+app.post('/api/downloads/open-folder', (req: Request, res: Response) => {
+  try {
+    const { folderPath, filePath } = req.body as { folderPath?: string; filePath?: string };
+    const candidate = (folderPath || (filePath ? path.dirname(filePath) : '')).trim();
+    if (!candidate) {
+      res.status(400).json({ error: 'Caminho da pasta não informado.' });
+      return;
+    }
+    const policy = loadPolicy();
+    const check = resolveTargetPath(candidate, policy);
+    if (!check.ok) {
+      res.status(403).json({ error: check.reason || 'Acesso à pasta negado.' });
+      return;
+    }
+    const resolvedFolder = check.resolvedPath;
+    let openedInOs = false;
+
+    const targetFileCheck = filePath ? resolveTargetPath(filePath, policy) : null;
+    const revealFile =
+      targetFileCheck?.ok && fs.existsSync(targetFileCheck.resolvedPath)
+        ? targetFileCheck.resolvedPath
+        : null;
+
+    if (fs.existsSync(resolvedFolder)) {
+      if (process.platform === 'win32') {
+        const args = revealFile ? [`/select,${revealFile}`] : [resolvedFolder];
+        execFile('explorer.exe', args, () => {});
+        openedInOs = true;
+      } else if (process.platform === 'darwin') {
+        const args = revealFile ? ['-R', revealFile] : [resolvedFolder];
+        execFile('open', args, () => {});
+        openedInOs = true;
+      } else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+        execFile('xdg-open', [resolvedFolder], () => {});
+        openedInOs = true;
+      }
+    }
+
+    res.json({ ok: true, openedInOs, folderPath: resolvedFolder });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao abrir pasta do download.',
+    });
+  }
+});
+
+// GitHub Self-Update APIs
+app.get('/api/updates/status', (_req: Request, res: Response) => {
+  res.json(getUpdateStatus());
+});
+
+app.post('/api/updates/config', (req: Request, res: Response) => {
+  try {
+    const { repo } = req.body as { repo?: string };
+    const normalized = saveUpdateRepo(String(repo || ''));
+    res.json({ ok: true, repo: normalized, status: getUpdateStatus() });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Repositório do GitHub inválido.',
+    });
+  }
+});
+
+app.post('/api/updates/check', async (req: Request, res: Response) => {
+  try {
+    const { repo } = (req.body || {}) as { repo?: string };
+    if (typeof repo === 'string' && repo.trim()) {
+      saveUpdateRepo(repo);
+    }
+    const status = await checkForUpdates();
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao procurar atualizações no GitHub.',
+    });
+  }
+});
+
+app.post('/api/updates/download', (_req: Request, res: Response) => {
+  try {
+    const status = startUpdateDownload();
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao iniciar download da atualização.',
+    });
+  }
+});
+
+app.post('/api/updates/install', (_req: Request, res: Response) => {
+  try {
+    const result = installDownloadedUpdate();
+    res.json(result);
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao iniciar o instalador da atualização.',
+    });
+  }
+});
+
+app.get('/api/updates/download-file', (_req: Request, res: Response) => {
+  try {
+    const installerPath = getVerifiedInstallerPath();
+    res.download(installerPath, path.basename(installerPath));
+  } catch (err: unknown) {
+    res.status(404).json({
+      error: err instanceof Error ? err.message : 'Instalador não encontrado.',
+    });
+  }
 });
 
 app.get('/api/trash/:id/preview', (req: Request, res: Response) => {

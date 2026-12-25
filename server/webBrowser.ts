@@ -1,5 +1,35 @@
+import crypto from 'crypto';
 import dns from 'dns/promises';
+import fs from 'fs';
 import net from 'net';
+import path from 'path';
+import type { DownloadItem } from '../src/types.ts';
+import {
+  appendAuditLog,
+  loadDownloadHistory,
+  loadPolicy,
+  saveDownloadHistory,
+} from './storage.ts';
+import { isExtensionProtected, resolveTargetPath } from './policy.ts';
+
+const activeDownloads = new Map<string, DownloadItem>();
+
+export function listAllDownloads(): DownloadItem[] {
+  const active = Array.from(activeDownloads.values()).sort(
+    (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+  );
+  const history = loadDownloadHistory();
+  return [...active, ...history];
+}
+
+export function removeDownloadRecord(id: string): void {
+  const history = loadDownloadHistory();
+  saveDownloadHistory(history.filter((item) => item.id !== id));
+}
+
+export function clearCompletedDownloads(): void {
+  saveDownloadHistory([]);
+}
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -222,5 +252,265 @@ export async function extractWebLinks(url: string, filter?: string, maxLinks = 2
     title: snapshot.title,
     totalMatched: filtered.length,
     links: filtered.slice(0, cap),
+  };
+}
+
+function sanitizeFileName(raw: string): string {
+  const base = raw
+    .split(/[\\/]/)
+    .pop() || '';
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned.slice(0, 180);
+}
+
+function extractFilenameFromDisposition(header: string | null): string {
+  if (!header) return '';
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return sanitizeFileName(decodeURIComponent(utf8Match[1].trim()));
+    } catch {
+      return sanitizeFileName(utf8Match[1].trim());
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"?([^";]+)"?/i);
+  if (plainMatch?.[1]) {
+    return sanitizeFileName(plainMatch[1].trim());
+  }
+  return '';
+}
+
+function deriveDownloadFilename(
+  explicitName: string | undefined,
+  disposition: string | null,
+  finalUrl: string
+): string {
+  if (explicitName && explicitName.trim()) {
+    const clean = sanitizeFileName(explicitName);
+    if (clean) return clean;
+  }
+  const fromHeader = extractFilenameFromDisposition(disposition);
+  if (fromHeader) return fromHeader;
+  try {
+    const parsed = new URL(finalUrl);
+    const segment = parsed.pathname.split('/').filter(Boolean).pop() || '';
+    const decoded = decodeURIComponent(segment);
+    const clean = sanitizeFileName(decoded);
+    if (clean) return clean;
+  } catch {
+    // ignore
+  }
+  return `download-${Date.now()}.bin`;
+}
+
+export async function downloadWebFile(
+  url: string,
+  destinationPath: string | undefined,
+  explicitFilename: string | undefined,
+  actor: 'user' | 'agent' = 'agent'
+) {
+  const policy = loadPolicy();
+  const safeUrl = await assertSafePublicUrl(url);
+
+  const downloadId = crypto.randomUUID();
+  const startedAt = new Date().toISOString();
+  const initialName = deriveDownloadFilename(explicitFilename, null, safeUrl.toString());
+
+  const activeEntry: DownloadItem = {
+    id: downloadId,
+    url: safeUrl.toString(),
+    fileName: initialName,
+    savedPath: '',
+    folderPath: '',
+    bytesDownloaded: 0,
+    totalBytes: null,
+    status: 'downloading',
+    startedAt,
+  };
+  activeDownloads.set(downloadId, activeEntry);
+
+  const recordFailure = (errorMessage: string) => {
+    activeDownloads.delete(downloadId);
+    const failed: DownloadItem = {
+      ...activeEntry,
+      status: 'error',
+      error: errorMessage,
+      completedAt: new Date().toISOString(),
+    };
+    const history = loadDownloadHistory();
+    saveDownloadHistory([failed, ...history]);
+  };
+
+  let res: Response;
+  try {
+    res = await fetch(safeUrl.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; soph_I.A-DesktopAgent/1.0)',
+        Accept: '*/*',
+      },
+      redirect: 'follow',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Falha de rede ao iniciar download.';
+    recordFailure(msg);
+    throw err;
+  }
+
+  if (!res.ok) {
+    const msg = `HTTP ${res.status} ao baixar ${safeUrl.toString()}`;
+    recordFailure(msg);
+    throw new Error(msg);
+  }
+
+  const finalUrl = res.url || safeUrl.toString();
+  try {
+    await assertSafePublicUrl(finalUrl);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'URL de redirecionamento bloqueada.';
+    recordFailure(msg);
+    throw err;
+  }
+
+  const declaredLengthRaw = Number(res.headers.get('content-length') || 0);
+  const totalBytesExpected = Number.isFinite(declaredLengthRaw) && declaredLengthRaw > 0
+    ? declaredLengthRaw
+    : null;
+
+  const suggestedName = deriveDownloadFilename(
+    explicitFilename,
+    res.headers.get('content-disposition'),
+    finalUrl
+  );
+
+  const rawDest = (destinationPath || '').trim();
+  let targetCandidate: string;
+  if (!rawDest) {
+    targetCandidate = path.join('downloads', suggestedName);
+  } else {
+    const destCheck = resolveTargetPath(rawDest, policy);
+    if (!destCheck.ok) {
+      const msg = destCheck.reason || 'Destino de download não autorizado pela política atual.';
+      recordFailure(msg);
+      throw new Error(msg);
+    }
+    const endsWithSep = /[\\/]$/.test(rawDest);
+    const existsAsDir =
+      fs.existsSync(destCheck.resolvedPath) &&
+      fs.statSync(destCheck.resolvedPath).isDirectory();
+    if (endsWithSep || existsAsDir) {
+      targetCandidate = path.join(destCheck.resolvedPath, suggestedName);
+    } else {
+      targetCandidate = destCheck.resolvedPath;
+    }
+  }
+
+  const finalCheck = resolveTargetPath(targetCandidate, policy);
+  if (!finalCheck.ok) {
+    const msg = finalCheck.reason || 'Destino de download não autorizado.';
+    appendAuditLog({
+      actor,
+      action: 'web_download_file',
+      target: targetCandidate,
+      status: 'denied',
+      detail: msg,
+    });
+    recordFailure(msg);
+    throw new Error(msg);
+  }
+
+  if (isExtensionProtected(finalCheck.resolvedPath, policy)) {
+    const reason = 'Extensão protegida nas Configurações não pode ser gravada por download.';
+    appendAuditLog({
+      actor,
+      action: 'web_download_file',
+      target: finalCheck.resolvedPath,
+      status: 'denied',
+      detail: reason,
+    });
+    recordFailure(reason);
+    throw new Error(reason);
+  }
+
+  if (!res.body) {
+    const msg = 'Resposta sem conteúdo para download.';
+    recordFailure(msg);
+    throw new Error(msg);
+  }
+
+  const fileName = path.basename(finalCheck.resolvedPath);
+  const folderPath = path.dirname(finalCheck.resolvedPath);
+  activeEntry.finalUrl = finalUrl;
+  activeEntry.fileName = fileName;
+  activeEntry.savedPath = finalCheck.resolvedPath;
+  activeEntry.folderPath = folderPath;
+  activeEntry.totalBytes = totalBytesExpected;
+  activeDownloads.set(downloadId, { ...activeEntry });
+
+  fs.mkdirSync(folderPath, { recursive: true });
+  const tempPath = `${finalCheck.resolvedPath}.sophia-part`;
+  const fileHandle = fs.createWriteStream(tempPath);
+
+  let totalBytes = 0;
+  try {
+    const reader = res.body.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      activeEntry.bytesDownloaded = totalBytes;
+      await new Promise<void>((resolve, reject) => {
+        fileHandle.write(value, (err) => (err ? reject(err) : resolve()));
+      });
+    }
+    await new Promise<void>((resolve, reject) => {
+      fileHandle.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+    fs.renameSync(tempPath, finalCheck.resolvedPath);
+  } catch (err) {
+    fileHandle.destroy();
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      // ignore cleanup error
+    }
+    const msg = err instanceof Error ? err.message : 'Erro durante a transferência do arquivo.';
+    recordFailure(msg);
+    throw err;
+  }
+
+  activeDownloads.delete(downloadId);
+  const completedItem: DownloadItem = {
+    ...activeEntry,
+    bytesDownloaded: totalBytes,
+    totalBytes: totalBytesExpected ?? totalBytes,
+    status: 'completed',
+    completedAt: new Date().toISOString(),
+  };
+  const history = loadDownloadHistory();
+  saveDownloadHistory([completedItem, ...history]);
+
+  const contentType = res.headers.get('content-type') || 'application/octet-stream';
+  appendAuditLog({
+    actor,
+    action: 'web_download_file',
+    target: finalCheck.resolvedPath,
+    status: 'allowed',
+    detail: `Baixado de ${finalUrl} (${totalBytes} bytes)`,
+  });
+
+  return {
+    ok: true,
+    id: downloadId,
+    url: safeUrl.toString(),
+    finalUrl,
+    savedPath: finalCheck.resolvedPath,
+    folderPath,
+    fileName,
+    bytes: totalBytes,
+    contentType,
   };
 }

@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import type {
   AuditEntry,
+  DownloadItem,
   McpServerConfig,
   PermissionPolicy,
   TrashItem,
@@ -20,6 +21,7 @@ const POLICY_FILE = path.join(CONFIG_DIR, 'policy.json');
 const MCP_FILE = path.join(CONFIG_DIR, 'mcp.json');
 const AUDIT_FILE = path.join(CONFIG_DIR, 'audit.json');
 const TRASH_INDEX_FILE = path.join(CONFIG_DIR, 'trash-index.json');
+const DOWNLOADS_FILE = path.join(CONFIG_DIR, 'downloads.json');
 
 export function ensureInitialized(): void {
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
@@ -301,6 +303,12 @@ export function createDefaultMcpServers(): McpServerConfig[] {
           capabilityKey: 'runMcpTool',
           riskLevel: 'low',
         },
+        {
+          name: 'web_download_file',
+          description: 'Baixa um arquivo direto de uma URL pública (http/https) para o PC/Workspace.',
+          capabilityKey: 'createOrEditFile',
+          riskLevel: 'medium',
+        },
       ],
     },
   ];
@@ -354,14 +362,32 @@ export function loadMcpServers(): McpServerConfig[] {
   ensureInitialized();
   const defaults = createDefaultMcpServers();
   const saved = readJson<McpServerConfig[]>(MCP_FILE, defaults);
-  const existingIds = new Set(saved.map((s) => s.id));
+  let changed = false;
+
+  const merged = saved.map((srv) => {
+    if (!srv.builtin) return srv;
+    const def = defaults.find((d) => d.id === srv.id);
+    if (!def) return srv;
+    const existingToolNames = new Set(srv.tools.map((t) => t.name));
+    const missingTools = def.tools.filter((t) => !existingToolNames.has(t.name));
+    if (missingTools.length > 0) {
+      changed = true;
+      return { ...srv, tools: [...srv.tools, ...missingTools] };
+    }
+    return srv;
+  });
+
+  const existingIds = new Set(merged.map((s) => s.id));
   const missingBuiltins = defaults.filter((d) => !existingIds.has(d.id));
   if (missingBuiltins.length > 0) {
-    const merged = [...saved, ...missingBuiltins];
-    writeJson(MCP_FILE, merged);
-    return merged;
+    changed = true;
+    merged.push(...missingBuiltins);
   }
-  return saved;
+
+  if (changed) {
+    writeJson(MCP_FILE, merged);
+  }
+  return merged;
 }
 
 export function saveMcpServers(servers: McpServerConfig[]): McpServerConfig[] {
@@ -401,4 +427,14 @@ export function loadTrashItems(): TrashItem[] {
 export function saveTrashItems(items: TrashItem[]): void {
   ensureInitialized();
   writeJson(TRASH_INDEX_FILE, items);
+}
+
+export function loadDownloadHistory(): DownloadItem[] {
+  ensureInitialized();
+  return readJson<DownloadItem[]>(DOWNLOADS_FILE, []);
+}
+
+export function saveDownloadHistory(items: DownloadItem[]): void {
+  ensureInitialized();
+  writeJson(DOWNLOADS_FILE, items.slice(0, 100));
 }

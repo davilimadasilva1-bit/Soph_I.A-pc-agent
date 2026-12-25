@@ -252,6 +252,17 @@ ipcMain.handle('sophia:open-external', async (_event, url) => {
   return false;
 });
 
+ipcMain.handle('sophia:quit-for-update', async () => {
+  setTimeout(() => {
+    if (serverProcess) {
+      serverProcess.kill();
+      serverProcess = null;
+    }
+    app.quit();
+  }, 400);
+  return true;
+});
+
 app.whenReady().then(async () => {
   try {
     session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {

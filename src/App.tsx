@@ -22,6 +22,8 @@ import { CliView } from './components/CliView';
 import { SettingsView } from './components/SettingsView';
 import { ApiKeysView } from './components/ApiKeysView';
 import { TrashView } from './components/TrashView';
+import { DownloadsPopover } from './components/DownloadsPopover';
+import { UpdateModal } from './components/UpdateModal';
 
 type TabId = 'agent' | 'files' | 'mcp' | 'cli' | 'apikeys' | 'settings' | 'trash';
 
@@ -83,6 +85,9 @@ export default function App() {
       return 20;
     }
   });
+  const [filesTargetFolder, setFilesTargetFolder] = useState<string | null>(null);
+  const [filesNavKey, setFilesNavKey] = useState(0);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const [conversations, setConversations] = useState<ChatConversation[]>(() =>
     loadStoredConversations()
@@ -315,6 +320,13 @@ export default function App() {
               {status.stats.totalFiles} arquivos · {status.stats.activeMcpServers} MCPs ·{' '}
               {status.stats.trashCount} na lixeira
             </div>
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="mt-2.5 text-left text-[11px] font-medium text-blue-600 transition-colors hover:text-blue-700 hover:underline dark:text-blue-400 dark:hover:text-blue-300"
+            >
+              procurar atualizações
+            </button>
           </div>
         )}
       </aside>
@@ -401,6 +413,14 @@ export default function App() {
               </>
             )}
 
+            <DownloadsPopover
+              onOpenFolder={(folderPath) => {
+                setFilesTargetFolder(folderPath);
+                setFilesNavKey((k) => k + 1);
+                setActiveTab('files');
+              }}
+            />
+
             <button
               type="button"
               onClick={() => setDarkMode((v) => !v)}
@@ -431,6 +451,8 @@ export default function App() {
           {activeTab === 'files' && status && (
             <FilesView
               workspaceRoot={status.workspaceRoot}
+              targetFolder={filesTargetFolder}
+              navigationKey={filesNavKey}
               onWorkspaceMutated={loadStatus}
             />
           )}
@@ -461,6 +483,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <UpdateModal open={updateModalOpen} onClose={() => setUpdateModalOpen(false)} />
     </div>
   );
 }

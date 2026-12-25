@@ -60,6 +60,21 @@ export interface TrashItem {
   source?: 'delete_tool' | 'files_ui' | 'cli';
 }
 
+export interface DownloadItem {
+  id: string;
+  url: string;
+  finalUrl?: string;
+  fileName: string;
+  savedPath: string;
+  folderPath: string;
+  bytesDownloaded: number;
+  totalBytes: number | null;
+  status: 'downloading' | 'completed' | 'error';
+  error?: string;
+  startedAt: string;
+  completedAt?: string;
+}
+
 export interface McpToolSpec {
   name: string;
   externalName?: string;
@@ -383,3 +398,56 @@ export interface SystemStatus {
     auditEvents: number;
   };
 }
+
+export type UpdatePhase =
+  | 'idle'
+  | 'unconfigured'
+  | 'checking'
+  | 'up_to_date'
+  | 'update_available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'error';
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  assetName?: string;
+  assetSize?: number;
+  downloadUrl?: string;
+  savedPath?: string;
+  repo: string;
+  repoUrl: string;
+  releasesUrl: string;
+  platform: string;
+  hasUpdate: boolean;
+  bytesDownloaded: number;
+  totalBytes: number | null;
+  percent: number | null;
+  checkedAt?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface SophiaDesktopBridge {
+  isElectron: boolean;
+  platform: string;
+  pickFolder: () => Promise<string | null>;
+  notify?: (title: string, body: string) => Promise<boolean>;
+  openExternal?: (url: string) => Promise<boolean>;
+  quitForUpdate?: () => Promise<boolean>;
+}
+
+declare global {
+  interface Window {
+    sophiaDesktop?: SophiaDesktopBridge;
+    kernoDesktop?: SophiaDesktopBridge;
+  }
+}
+

@@ -249,10 +249,11 @@ function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
     '7. Exclusão segura (soft delete): Nunca exclua arquivos permanentemente. Use sempre a lixeira segura (soft delete). Ao apagar, informe o ID de restauração. Se o usuário pedir exclusão permanente, confirme duas vezes antes.',
     '8. Contorno de bloqueio de operadores de shell: Quando o CLI Runner rejeitar operadores de shell (|, &&, >, ;), não reporte falha: escreva o comando completo dentro de um script .bat ou .ps1 no Workspace e execute o script com um único comando CLI.',
     '9. Orçamento de etapas com aviso prévio: Antes de iniciar uma tarefa, estime o número de chamadas de ferramenta necessárias. Se a estimativa for maior que 70% do limite atual configurado pelo usuário, avise ANTES de começar e proponha a versão em script de execução única.',
-    '10. Se uma ferramenta retornar erro de permissão ou segurança, explique a regra que impediu a ação.',
-    '11. Ao concluir, informe resumidamente os caminhos exatos modificados ou encontrados.',
+    '10. Download de arquivos da web: Você agora possui a ferramenta dedicada web_download_file para baixar arquivos diretamente de URLs públicas (http/https) sem limite de tamanho para o PC/Workspace (se o destino não for informado, salva automaticamente em downloads/ dentro do Workspace). Prefira web_download_file em vez de comandos CLI para downloads diretos e, ao concluir, informe o caminho exato salvo e o tamanho.',
+    '11. Se uma ferramenta retornar erro de permissão ou segurança, explique a regra que impediu a ação.',
+    '12. Ao concluir, informe resumidamente os caminhos exatos modificados ou encontrados.',
     ...(runtime.tokenSaver
-      ? ['12. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
+      ? ['13. Modo econômico ativo: seja conciso e evite chamadas repetidas de ferramentas já consultadas.']
       : []),
     '--- Estado atual ---',
     `Limite etapas: ${runtime.maxSteps} (aviso prévio 70% = ${preWarnThreshold} chamadas) | Limite resposta: ${runtime.maxOutputChars} chars | Escopo: ${policy.scopeMode}`,
@@ -338,6 +339,11 @@ function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
       args.action === 'write'
         ? `Gravar texto na Área de Transferência`
         : `Ler Área de Transferência do PC`;
+  } else if (name === 'web_download_file') {
+    const dlUrl = String(args.url || '');
+    const dest = args.destinationPath ? String(args.destinationPath) : 'downloads/';
+    target = `${dlUrl} -> ${dest}`;
+    summary = `Baixar arquivo da web para ${dest}`;
   }
 
   return {
@@ -791,6 +797,10 @@ function describeToolActivity(name: string, args: Record<string, unknown>): stri
       return 'lendo página web...';
     case 'web_extract_links':
       return 'extraindo links...';
+    case 'web_download_file': {
+      const dlTarget = shortTargetLabel(args.filename || args.url);
+      return dlTarget ? `baixando ${dlTarget}...` : 'baixando arquivo...';
+    }
     default:
       return name.startsWith('ext_') ? `executando ferramenta MCP...` : `executando ${name}...`;
   }
@@ -1012,6 +1022,17 @@ function summarizeResult(toolName: string, result: unknown): string {
   }
   if (toolName === 'web_extract_links') {
     return `${Array.isArray(data?.links) ? data.links.length : 0} link(s) extraído(s)`;
+  }
+  if (toolName === 'web_download_file') {
+    const fileName = String(data?.fileName || 'arquivo');
+    const bytes = Number(data?.bytes || 0);
+    const sizeLabel =
+      bytes >= 1024 * 1024
+        ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+        : bytes >= 1024
+          ? `${(bytes / 1024).toFixed(1)} KB`
+          : `${bytes} B`;
+    return `Baixado: ${fileName} (${sizeLabel})`;
   }
   if (toolName.startsWith('ext_')) {
     return `MCP externo (${String(data?.server || '')}): ${String(data?.tool || toolName)}`;

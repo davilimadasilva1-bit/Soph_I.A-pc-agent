@@ -9,16 +9,24 @@ import {
   RotateCcw,
   ArrowUp,
   Lock,
+  Download,
 } from 'lucide-react';
 import type { FileEntry, SearchMatch, TrashItem } from '../types';
 
 interface FilesViewProps {
   workspaceRoot: string;
+  targetFolder?: string | null;
+  navigationKey?: number;
   onWorkspaceMutated: () => void;
 }
 
-export function FilesView({ workspaceRoot, onWorkspaceMutated }: FilesViewProps) {
-  const [currentPath, setCurrentPath] = useState('.');
+export function FilesView({
+  workspaceRoot,
+  targetFolder,
+  navigationKey,
+  onWorkspaceMutated,
+}: FilesViewProps) {
+  const [currentPath, setCurrentPath] = useState(targetFolder || '.');
   const [resolvedPath, setResolvedPath] = useState(workspaceRoot);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
@@ -77,9 +85,11 @@ export function FilesView({ workspaceRoot, onWorkspaceMutated }: FilesViewProps)
   }, []);
 
   useEffect(() => {
-    loadDirectory('.');
+    setShowTrash(false);
+    setSearchResults(null);
+    loadDirectory(targetFolder || '.');
     loadTrash();
-  }, [loadDirectory, loadTrash]);
+  }, [loadDirectory, loadTrash, targetFolder, navigationKey]);
 
   async function openFile(filePath: string) {
     setFileLoading(true);
@@ -216,6 +226,18 @@ export function FilesView({ workspaceRoot, onWorkspaceMutated }: FilesViewProps)
         text: err instanceof Error ? err.message : 'Erro ao pesquisar.',
       });
     }
+  }
+
+  function handleDownloadFile(filePath: string, fileName?: string) {
+    const url = `/api/files/download?path=${encodeURIComponent(filePath)}`;
+    const link = document.createElement('a');
+    link.href = url;
+    if (fileName) {
+      link.download = fileName;
+    }
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   async function handleRestoreTrash(id: string) {
@@ -552,6 +574,17 @@ export function FilesView({ workspaceRoot, onWorkspaceMutated }: FilesViewProps)
                         <span className="font-mono text-xs text-slate-400 tabular-nums">
                           {entry.type === 'directory' ? 'Pasta' : formatBytes(entry.size)}
                         </span>
+                        {entry.type === 'file' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadFile(entry.path, entry.name)}
+                            title={`Baixar ${entry.name}`}
+                            aria-label={`Baixar ${entry.name}`}
+                            className="rounded p-1 text-slate-400 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-950/40 dark:hover:text-blue-400"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {entry.type === 'file' && !entry.isProtected && (
                           confirmDeletePath === entry.path ? (
                             <div className="flex items-center gap-1">
@@ -613,6 +646,19 @@ export function FilesView({ workspaceRoot, onWorkspaceMutated }: FilesViewProps)
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleDownloadFile(
+                        selectedFile.path,
+                        selectedFile.relativePath.split(/[\\/]/).pop()
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Baixar
+                  </button>
                   <button
                     type="button"
                     disabled={saving || !isDirty || selectedFile.isProtected}

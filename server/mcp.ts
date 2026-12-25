@@ -19,7 +19,7 @@ import {
   listDesktopProcesses,
   openDesktopTarget,
 } from './desktopOs.ts';
-import { extractWebLinks, fetchWebSnapshot } from './webBrowser.ts';
+import { downloadWebFile, extractWebLinks, fetchWebSnapshot } from './webBrowser.ts';
 import { callExternalMcpTool } from './mcpClient.ts';
 
 export interface ToolMeta {
@@ -50,6 +50,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   desktop_windows_control: { capabilityKey: 'runCli', riskLevel: 'high', serverId: 'sophia-desktop-os' },
   web_fetch_snapshot: { capabilityKey: 'runMcpTool', riskLevel: 'low', serverId: 'sophia-web-browser' },
   web_extract_links: { capabilityKey: 'runMcpTool', riskLevel: 'low', serverId: 'sophia-web-browser' },
+  web_download_file: { capabilityKey: 'createOrEditFile', riskLevel: 'medium', serverId: 'sophia-web-browser' },
 };
 
 const ALL_DECLARATIONS: FunctionDeclaration[] = [
@@ -315,6 +316,30 @@ const ALL_DECLARATIONS: FunctionDeclaration[] = [
         url: { type: Type.STRING, description: 'URL pública da página.' },
         filter: { type: Type.STRING, description: 'Palavra-chave opcional para filtrar links.' },
         maxLinks: { type: Type.INTEGER, description: 'Quantidade máxima de links (padrão 25).' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'web_download_file',
+    description:
+      'Baixa um arquivo diretamente de uma URL pública (http/https) para o Workspace (pasta downloads/) ou caminho de destino especificado no PC.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: 'URL pública direta do arquivo começando com https:// ou http://.',
+        },
+        destinationPath: {
+          type: Type.STRING,
+          description:
+            'Pasta ou caminho completo de destino opcional. Se omitido, salva em downloads/ dentro do Workspace.',
+        },
+        filename: {
+          type: Type.STRING,
+          description: 'Nome opcional do arquivo salvo (se omitido, detecta automaticamente pela URL ou cabeçalho).',
+        },
       },
       required: ['url'],
     },
@@ -633,6 +658,14 @@ export async function executeMcpTool(
         String(args.url || ''),
         args.filter ? String(args.filter) : undefined,
         typeof args.maxLinks === 'number' ? args.maxLinks : 25
+      );
+    }
+    case 'web_download_file': {
+      return downloadWebFile(
+        String(args.url || ''),
+        args.destinationPath ? String(args.destinationPath) : undefined,
+        args.filename ? String(args.filename) : undefined,
+        actor
       );
     }
     default: {
