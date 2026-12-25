@@ -67,6 +67,15 @@ import {
   saveUpdateRepo,
   startUpdateDownload,
 } from './server/updater.ts';
+import {
+  discoverLocalGgufModels,
+  getLocalLlmStatus,
+  installEmbeddedEngine,
+  maybeAutoStartLocalLlm,
+  saveLocalLlmConfig,
+  startLocalLlm,
+  stopLocalLlm,
+} from './server/localLlm.ts';
 
 ensureInitialized();
 
@@ -894,6 +903,67 @@ app.post('/api/agent/approve', async (req: Request, res: Response) => {
   }
 });
 
+// Embedded Local LLM (e.g. nvidia/nemotron-3-nano-4b via headless llama-server)
+app.get('/api/local-llm/status', (_req: Request, res: Response) => {
+  res.json(getLocalLlmStatus());
+});
+
+app.put('/api/local-llm/config', (req: Request, res: Response) => {
+  try {
+    const config = saveLocalLlmConfig((req.body || {}) as Record<string, unknown>);
+    res.json({ config, status: getLocalLlmStatus() });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao salvar configuração local.',
+    });
+  }
+});
+
+app.get('/api/local-llm/discover', (_req: Request, res: Response) => {
+  try {
+    const models = discoverLocalGgufModels();
+    res.json({ models });
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao procurar modelos .gguf no PC.',
+    });
+  }
+});
+
+app.post('/api/local-llm/install-engine', (req: Request, res: Response) => {
+  const backend = req.body?.backend === 'cpu' ? 'cpu' : req.body?.backend === 'vulkan' ? 'vulkan' : undefined;
+  void installEmbeddedEngine(backend);
+  res.json(getLocalLlmStatus());
+});
+
+app.post('/api/local-llm/start', async (req: Request, res: Response) => {
+  try {
+    const patch = req.body && typeof req.body === 'object' ? req.body : undefined;
+    const status = await startLocalLlm(patch);
+    if (status.phase === 'error') {
+      res.status(400).json(status);
+      return;
+    }
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      error: err instanceof Error ? err.message : 'Erro ao iniciar motor local.',
+    });
+  }
+});
+
+app.post('/api/local-llm/stop', async (_req: Request, res: Response) => {
+  try {
+    const status = await stopLocalLlm();
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erro ao parar motor local.',
+    });
+  }
+});
+
 // Ensure unknown /api/* routes always return JSON instead of HTML fallback
 app.all('/api/*', (req: Request, res: Response) => {
   res.status(404).json({ error: `Rota da API não encontrada: ${req.method} ${req.path}` });
@@ -922,6 +992,7 @@ async function startServer(): Promise<void> {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`soph_I.A server listening on http://0.0.0.0:${port}`);
+    void maybeAutoStartLocalLlm();
   });
 }
 
@@ -931,9 +1002,13 @@ startServer().catch((err) => {
 });
 
 process.on('SIGINT', () => {
-  void disconnectAllExternalMcpServers().finally(() => process.exit(0));
+  void Promise.allSettled([disconnectAllExternalMcpServers(), stopLocalLlm()]).finally(() =>
+    process.exit(0)
+  );
 });
 
 process.on('SIGTERM', () => {
-  void disconnectAllExternalMcpServers().finally(() => process.exit(0));
+  void Promise.allSettled([disconnectAllExternalMcpServers(), stopLocalLlm()]).finally(() =>
+    process.exit(0)
+  );
 });

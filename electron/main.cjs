@@ -227,6 +227,22 @@ ipcMain.handle('kerno:pick-folder', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('sophia:pick-gguf-file', async () => {
+  if (!mainWindow) return null;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Selecionar modelo GGUF (ex: NVIDIA Nemotron 3 Nano 4B)',
+    properties: ['openFile'],
+    filters: [
+      { name: 'Modelos GGUF', extensions: ['gguf'] },
+      { name: 'Todos os arquivos', extensions: ['*'] },
+    ],
+  });
+  if (result.canceled || result.filePaths.length === 0) {
+    return null;
+  }
+  return result.filePaths[0];
+});
+
 ipcMain.handle('sophia:notify', async (_event, payload) => {
   try {
     if (Notification.isSupported()) {

@@ -273,7 +273,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                 type="text"
                 value={repoInput}
                 onChange={(e) => setRepoInput(e.target.value)}
-                placeholder="https://github.com/usuario/soph_I.A"
+                placeholder="https://github.com/davilimadasilva1-bit/Soph_I.A-pc-agent"
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-[#111723] dark:text-slate-100"
                 autoFocus
               />

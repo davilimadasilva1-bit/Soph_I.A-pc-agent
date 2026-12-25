@@ -88,6 +88,7 @@ export default function App() {
   const [filesTargetFolder, setFilesTargetFolder] = useState<string | null>(null);
   const [filesNavKey, setFilesNavKey] = useState(0);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [chatTriggerKey, setChatTriggerKey] = useState(0);
 
   const [conversations, setConversations] = useState<ChatConversation[]>(() =>
     loadStoredConversations()
@@ -147,6 +148,7 @@ export default function App() {
   function handleNewConversation() {
     setActiveConversationId(crypto.randomUUID());
     setDraftMessages([]);
+    setChatTriggerKey((k) => k + 1);
     setActiveTab('agent');
   }
 
@@ -155,6 +157,7 @@ export default function App() {
     if (!found) return;
     setActiveConversationId(found.id);
     setDraftMessages(found.messages);
+    setChatTriggerKey((k) => k + 1);
     setActiveTab('agent');
   }
 
@@ -438,6 +441,8 @@ export default function App() {
         <main className="min-h-0 flex-1 overflow-hidden">
           {activeTab === 'agent' && status && (
             <AgentView
+              conversationId={activeConversationId}
+              chatTriggerKey={chatTriggerKey}
               providers={status.providers}
               primaryKey={status.primaryKey}
               vaultKeys={status.vaultKeys}

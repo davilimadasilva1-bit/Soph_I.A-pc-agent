@@ -151,6 +151,8 @@ async function fetchGitHubWithSafeRedirects(
   throw new Error('Excesso de redirecionamentos ao acessar o GitHub.');
 }
 
+const DEFAULT_GITHUB_REPO = 'davilimadasilva1-bit/Soph_I.A-pc-agent';
+
 function loadConfiguredRepo(): string {
   ensureInitialized();
   try {
@@ -168,10 +170,10 @@ function loadConfiguredRepo(): string {
     try {
       return parseGitHubRepo(envRepo);
     } catch {
-      return '';
+      return DEFAULT_GITHUB_REPO;
     }
   }
-  return '';
+  return DEFAULT_GITHUB_REPO;
 }
 
 export function saveUpdateRepo(rawRepo: string): string {

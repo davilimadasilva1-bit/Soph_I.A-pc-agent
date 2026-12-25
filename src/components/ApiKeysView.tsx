@@ -23,6 +23,7 @@ import {
   type ApiKeyEntry,
   type VaultProviderId,
 } from '../types';
+import { LocalModelCard } from './LocalModelCard';
 
 interface ApiKeysViewProps {
   onWorkspaceMutated: () => void;
@@ -387,6 +388,14 @@ export function ApiKeysView({ onWorkspaceMutated }: ApiKeysViewProps) {
             é usada imediatamente pela soph_I.A.
           </div>
         </div>
+
+        {/* Embedded Local LLM (nvidia/nemotron-3-nano-4b) */}
+        <LocalModelCard
+          onActivated={async () => {
+            await fetchVault();
+            onWorkspaceMutated();
+          }}
+        />
 
         {message && (
           <div

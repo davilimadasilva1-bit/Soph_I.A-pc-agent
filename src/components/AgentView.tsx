@@ -11,10 +11,18 @@ import {
   MicOff,
   Volume2,
   VolumeX,
+  Home,
+  MessageSquare,
+  PanelRight,
+  Maximize2,
 } from 'lucide-react';
 import type { ChatMessage, ProviderStatus, SystemStatus } from '../types';
+import { InteractiveHouseView } from './InteractiveHouseView';
+import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
 
 interface AgentViewProps {
+  conversationId: string;
+  chatTriggerKey?: number;
   providers: ProviderStatus[];
   primaryKey?: SystemStatus['primaryKey'];
   vaultKeys?: SystemStatus['vaultKeys'];
@@ -26,6 +34,8 @@ interface AgentViewProps {
 }
 
 export function AgentView({
+  conversationId,
+  chatTriggerKey = 0,
   providers,
   primaryKey,
   vaultKeys = [],
@@ -35,6 +45,9 @@ export function AgentView({
   onMessagesChange,
   onWorkspaceMutated,
 }: AgentViewProps) {
+  const [viewMode, setViewMode] = useState<'house' | 'chat'>(() =>
+    chatTriggerKey > 0 ? 'chat' : 'house'
+  );
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [activityLabel, setActivityLabel] = useState<string>('pensando...');
@@ -50,12 +63,39 @@ export function AgentView({
       return false;
     }
   });
+  const [showOfficeLive, setShowOfficeLive] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem('sophia_live_office');
+      return raw === null ? true : raw === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [dockChatOpen, setDockChatOpen] = useState<boolean>(false);
+  const [chatRoomTarget, setChatRoomTarget] = useState<NotebookRoomTarget | null>(null);
+  const dockInputRef = useRef<HTMLInputElement>(null);
+  const dockBottomRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<{
     stop: () => void;
     abort: () => void;
   } | null>(null);
   const baseInputRef = useRef<string>('');
   const bottomRef = useRef<HTMLDivElement>(null);
+  const prevChatTriggerRef = useRef<number>(chatTriggerKey);
+  const prevConvIdRef = useRef<string>(conversationId);
+
+  useEffect(() => {
+    if (prevChatTriggerRef.current !== chatTriggerKey) {
+      prevChatTriggerRef.current = chatTriggerKey;
+      prevConvIdRef.current = conversationId;
+      setViewMode('chat');
+      return;
+    }
+    if (prevConvIdRef.current !== conversationId) {
+      prevConvIdRef.current = conversationId;
+      setViewMode(messages.length > 0 ? 'chat' : 'house');
+    }
+  }, [chatTriggerKey, conversationId, messages.length]);
 
   useEffect(() => {
     return () => {
@@ -183,7 +223,17 @@ export function AgentView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, loading]);
+    if (dockChatOpen) {
+      dockBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, loading, dockChatOpen]);
+
+  useEffect(() => {
+    if (viewMode === 'house' && dockChatOpen) {
+      const t = setTimeout(() => dockInputRef.current?.focus(), 60);
+      return () => clearTimeout(t);
+    }
+  }, [viewMode, dockChatOpen]);
 
   const effectiveKey = primaryKey || vaultKeys[0] || null;
 
@@ -414,14 +464,281 @@ export function AgentView({
     return map[key] || key;
   }
 
+  const sophiaMode: SophiaMode =
+    loading || resolvingId
+      ? 'working'
+      : viewMode === 'house'
+        ? dockChatOpen || listening
+          ? 'chatting'
+          : 'idle'
+        : messages.length > 0 || listening
+          ? 'chatting'
+          : 'idle';
+
+  const toggleOfficeLive = () => {
+    setShowOfficeLive((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('sophia_live_office', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  if (viewMode === 'house') {
+    const roomLocationLabel =
+      chatRoomTarget === 'bedroom'
+        ? 'no quarto'
+        : chatRoomTarget === 'office'
+          ? 'na sala da diretoria'
+          : 'no escritório';
+
+    return (
+      <div className="flex h-full min-h-0 flex-col bg-[#11151d]">
+        <div className="min-h-0 flex-1">
+          <InteractiveHouseView
+            onOpenChat={() => setViewMode('chat')}
+            onNotebookClick={(room) => {
+              setChatRoomTarget(room);
+              setDockChatOpen(true);
+            }}
+            chatRoomTarget={chatRoomTarget}
+            sophiaMode={sophiaMode}
+            sophiaStatusText={activityLabel}
+          />
+        </div>
+
+        {dockChatOpen && (
+          <div className="flex h-[260px] shrink-0 flex-col border-t border-white/15 bg-[#0F1520] text-slate-100">
+            {/* Slim Dock Header */}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#141923] px-4 py-1.5">
+              <div className="flex min-w-0 items-center gap-2 text-xs">
+                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                <span className="font-semibold text-white">soph_I.A</span>
+                <span className="text-slate-500">·</span>
+                <span className="truncate text-sky-300">
+                  {loading || resolvingId
+                    ? activityLabel
+                    : listening
+                      ? 'ouvindo...'
+                      : roomLocationLabel}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('chat')}
+                  title="Abrir chat em tela cheia"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                  <span>Expandir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDockChatOpen(false);
+                    setChatRoomTarget(null);
+                  }}
+                  title="Fechar chat e deixar a soph_I.A voltar para a rotina"
+                  aria-label="Fechar chat"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {!anyApiReady && (
+              <div className="shrink-0 border-b border-amber-900/50 bg-amber-950/40 px-4 py-1.5 text-[11px] text-amber-200">
+                Configure sua chave na aba Chaves de API no menu lateral para conversar.
+              </div>
+            )}
+
+            {/* Compact Scrollable Messages */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2.5 space-y-2.5">
+              {messages.length === 0 ? (
+                <div className="py-3 text-center text-xs text-slate-400">
+                  A soph_I.A apareceu {roomLocationLabel}. Digite ou fale abaixo para conversar.
+                </div>
+              ) : (
+                messages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      msg.role === 'user' ? 'items-end' : 'items-start'
+                    }`}
+                  >
+                    <div
+                      className={`max-w-[85%] rounded-lg border px-3 py-1.5 text-xs leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'border-blue-500/40 bg-blue-600 text-white'
+                          : msg.error
+                            ? 'border-red-900/60 bg-red-950/40 text-red-200'
+                            : 'border-white/10 bg-[#182030] text-slate-100'
+                      }`}
+                    >
+                      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+
+                      {msg.pendingApproval && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/10 pt-2">
+                          <span className="text-[11px] text-amber-300">
+                            {msg.pendingApproval.summary}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={resolvingId === msg.pendingApproval.id}
+                            onClick={() =>
+                              handleApprovalDecision(
+                                msg.id,
+                                msg.pendingApproval!.id,
+                                'approve'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            <Check className="h-3 w-3" />
+                            Aprovar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resolvingId === msg.pendingApproval.id}
+                            onClick={() =>
+                              handleApprovalDecision(
+                                msg.id,
+                                msg.pendingApproval!.id,
+                                'deny'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                          >
+                            <X className="h-3 w-3" />
+                            Recusar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+
+              {(loading || resolvingId) && (
+                <div className="flex items-center gap-2 pl-1 text-[11px] text-sky-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                  <span>{activityLabel}</span>
+                </div>
+              )}
+              <div ref={dockBottomRef} />
+            </div>
+
+            {/* Dock Composer */}
+            <div className="shrink-0 border-t border-white/10 bg-[#141923] px-4 py-2">
+              {voiceError && (
+                <div className="mb-1 text-[11px] text-red-400">{voiceError}</div>
+              )}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (listening) {
+                    try {
+                      recognitionRef.current?.stop();
+                    } catch {
+                      // ignore
+                    }
+                    setListening(false);
+                  }
+                  sendPrompt();
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  ref={dockInputRef}
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder="Converse com a soph_I.A..."
+                  className="h-9 flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 text-xs text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={toggleMicrophone}
+                  title={listening ? 'Parar microfone' : 'Falar pelo microfone'}
+                  aria-label={listening ? 'Parar microfone' : 'Usar microfone'}
+                  className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors shrink-0 ${
+                    listening
+                      ? 'border-red-500 bg-red-500 text-white hover:bg-red-600'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  {listening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="submit"
+                  disabled={loading || !input.trim()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Enviar
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col">
+      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 py-1.5 dark:border-slate-800 dark:bg-[#0F1520]">
+        <div
+          role="group"
+          aria-label="Modo de visualização do Assistente IA"
+          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80"
+        >
+          <button
+            type="button"
+            onClick={() => setViewMode('house')}
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap"
+          >
+            <Home className="h-3.5 w-3.5" />
+            <span>Casa</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('chat')}
+            className="inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1 text-xs font-semibold text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400 whitespace-nowrap"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>Chat</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={toggleOfficeLive}
+          title={showOfficeLive ? 'Ocultar escritório ao vivo' : 'Mostrar escritório ao vivo'}
+          className={`hidden lg:inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            showOfficeLive
+              ? 'border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25'
+              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800'
+          }`}
+        >
+          <PanelRight className="h-3.5 w-3.5" />
+          <span>Escritório ao vivo</span>
+        </button>
+      </div>
+
       {!anyApiReady && (
         <div className="border-b border-amber-200 bg-amber-50 px-6 py-2.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
           Nenhuma chave real ativa detectada. Configure sua chave na aba Chaves de API no menu lateral para ativar a assistente.
         </div>
       )}
 
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col">
       {/* Message stream */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto max-w-4xl space-y-6">
@@ -737,6 +1054,20 @@ export function AgentView({
             Enviar
           </button>
         </form>
+      </div>
+        </div>
+
+        {showOfficeLive && (
+          <div className="hidden lg:flex w-[380px] xl:w-[440px] shrink-0 flex-col border-l border-slate-200 dark:border-slate-800">
+            <InteractiveHouseView
+              compact
+              sophiaMode={sophiaMode}
+              sophiaStatusText={activityLabel}
+              onOpenChat={() => {}}
+              onExpand={() => setViewMode('house')}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

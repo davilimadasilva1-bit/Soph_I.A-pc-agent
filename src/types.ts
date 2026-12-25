@@ -435,10 +435,62 @@ export interface UpdateStatus {
   error?: string;
 }
 
+export type LocalLlmBackend = 'vulkan' | 'cpu';
+
+export type LocalLlmPhase =
+  | 'stopped'
+  | 'installing_engine'
+  | 'starting'
+  | 'running'
+  | 'error';
+
+export interface LocalLlmConfig {
+  modelPath: string;
+  hfRepo: string;
+  useHfFallback: boolean;
+  modelAlias: string;
+  port: number;
+  ctxSize: number;
+  gpuLayers: number;
+  backend: LocalLlmBackend;
+  autoStart: boolean;
+  activateInVault: boolean;
+}
+
+export interface LocalLlmDiscoveredModel {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  source: string;
+  isNemotron: boolean;
+}
+
+export interface LocalLlmStatus {
+  phase: LocalLlmPhase;
+  config: LocalLlmConfig;
+  engineInstalled: boolean;
+  engineBinaryPath?: string;
+  engineVersion?: string;
+  engineBackend?: string;
+  runningPort?: number;
+  endpointUrl?: string;
+  pid?: number;
+  downloadBytes: number;
+  downloadTotalBytes: number | null;
+  downloadPercent: number | null;
+  message?: string;
+  error?: string;
+  logs: string[];
+  platform: string;
+  arch: string;
+  supportsEngineDownload: boolean;
+}
+
 export interface SophiaDesktopBridge {
   isElectron: boolean;
   platform: string;
   pickFolder: () => Promise<string | null>;
+  pickGgufFile?: () => Promise<string | null>;
   notify?: (title: string, body: string) => Promise<boolean>;
   openExternal?: (url: string) => Promise<boolean>;
   quitForUpdate?: () => Promise<boolean>;
