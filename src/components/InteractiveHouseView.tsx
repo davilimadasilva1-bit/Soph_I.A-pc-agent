@@ -7,7 +7,10 @@ import {
   Play,
   Pause,
   Maximize2,
+  RefreshCw,
+  X,
 } from 'lucide-react';
+import type { ApiHealthResult } from '../types';
 import {
   HOUSE_OBJECT_MAP,
   INITIAL_HOUSE_STATE,
@@ -20,6 +23,12 @@ import {
 } from '../data/houseData';
 import { IsoBox, IsoPlant, IsoQuad, iso, pts } from './IsometricPrimitives';
 import { SophiaSprite } from './SophiaSprite';
+import {
+  ApiCrossSprite,
+  ApiLiveCharacters,
+  EmptyPlotGround,
+  computePlotCrossCoords,
+} from './ApiHouseOverlay';
 import {
   HOUSE_WAYPOINTS,
   NOTEBOOK_CHAT_SPOTS,
@@ -92,6 +101,9 @@ interface InteractiveHouseViewProps {
   compact?: boolean;
   onExpand?: () => void;
   topBarLeft?: ReactNode;
+  apiHealthResults?: ApiHealthResult[];
+  apiHealthTesting?: boolean;
+  onRetestApis?: () => void;
 }
 
 function loadHouseState(): HouseState {
@@ -114,6 +126,9 @@ export function InteractiveHouseView({
   compact = false,
   onExpand,
   topBarLeft,
+  apiHealthResults = [],
+  apiHealthTesting = false,
+  onRetestApis,
 }: InteractiveHouseViewProps) {
   const [house, setHouse] = useState<HouseState>(() => loadHouseState());
   const [activeRoom, setActiveRoom] = useState<RoomId>(() =>
@@ -121,6 +136,8 @@ export function InteractiveHouseView({
   );
   const [selectedId, setSelectedId] = useState<HouseObjectId | null>('game_tv');
   const [hoveredId, setHoveredId] = useState<HouseObjectId | null>(null);
+  const [hoveredApi, setHoveredApi] = useState<ApiHealthResult | null>(null);
+  const [selectedApi, setSelectedApi] = useState<ApiHealthResult | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
       const raw = localStorage.getItem(SOUND_KEY);
@@ -621,6 +638,15 @@ export function InteractiveHouseView({
   const gameTvScreenColors = ['#181c26', '#2563eb', '#10b981', '#ec4899'];
   const livingTvScreenColors = ['#181c26', '#1e3a8a', '#7c3aed', '#0284c7'];
 
+  const onlineApis = apiHealthResults.filter((r) => r.status === 'online');
+  const failedApis = apiHealthResults.filter((r) => r.status === 'error');
+  const crossCoords = computePlotCrossCoords(failedApis.length);
+  const crossItems = failedApis
+    .map((api, idx) => ({ api, pos: crossCoords[idx] }))
+    .filter((item) => Boolean(item.pos))
+    .sort((a, b) => a.pos.x + a.pos.y - (b.pos.x + b.pos.y));
+  const activeApiCard = selectedApi || hoveredApi;
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#11151d] text-slate-100">
       {/* Compact Live Office Header OR Full Room Focus & Actions Toolbar */}
@@ -650,6 +676,24 @@ export function InteractiveHouseView({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onRetestApis && (
+              <button
+                type="button"
+                onClick={onRetestApis}
+                disabled={apiHealthTesting}
+                title="Testar novamente todas as APIs salvas (ultra leve, ~5–10 tokens)"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3 w-3 ${apiHealthTesting ? 'animate-spin' : ''}`} />
+                <span>
+                  {apiHealthTesting
+                    ? 'Testando…'
+                    : apiHealthResults.length > 0
+                      ? `${onlineApis.length} on · ${failedApis.length} off`
+                      : 'Testar APIs'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setRoutineEnabled((v) => !v)}
@@ -710,7 +754,10 @@ export function InteractiveHouseView({
           viewBox={activeViewBox}
           className={`h-full w-full select-none ${isPanning ? 'cursor-grabbing' : ''}`}
           preserveAspectRatio="xMidYMid meet"
-          onClick={() => setSelectedId(null)}
+          onClick={() => {
+            setSelectedId(null);
+            setSelectedApi(null);
+          }}
           onMouseDown={handleSvgMouseDown}
           onContextMenu={(e) => e.preventDefault()}
           style={{
@@ -2096,6 +2143,42 @@ export function InteractiveHouseView({
           <IsoPlant x={15.35} y={9.3} size={0.85} bloomed={house.plantsWatered} />
           <IsoPlant x={23.45} y={0.82} size={0.88} bloomed={house.plantsWatered} />
 
+          {/* Empty plot next to the house & crosses for failed APIs */}
+          {!compact && (
+            <g>
+              <EmptyPlotGround
+                failedCount={failedApis.length}
+                testing={apiHealthTesting}
+              />
+              {crossItems.map(({ api, pos }) => (
+                <ApiCrossSprite
+                  key={api.id}
+                  api={api}
+                  x={pos.x}
+                  y={pos.y}
+                  selected={selectedApi?.id === api.id}
+                  onHover={setHoveredApi}
+                  onSelect={(clicked) =>
+                    setSelectedApi((prev) => (prev?.id === clicked.id ? null : clicked))
+                  }
+                />
+              ))}
+            </g>
+          )}
+
+          {/* Living characters for every active/online API key */}
+          {!compact && onlineApis.length > 0 && (
+            <ApiLiveCharacters
+              onlineApis={onlineApis}
+              enabled={routineEnabled}
+              selectedId={selectedApi?.id || null}
+              onHover={setHoveredApi}
+              onSelect={(clicked) =>
+                setSelectedApi((prev) => (prev?.id === clicked.id ? null : clicked))
+              }
+            />
+          )}
+
           {/* Living soph_I.A Character Sprite */}
           <SophiaSprite
             x={sophiaPos.x}
@@ -2111,11 +2194,76 @@ export function InteractiveHouseView({
         </svg>
 
         {/* Quiet floating hover label at top-left (only when hovering an object) */}
-        {hoveredMeta && (
+        {hoveredMeta && !activeApiCard && (
           <div className="pointer-events-none absolute left-4 top-3 rounded-lg bg-slate-950/85 px-3 py-1.5 text-xs text-slate-100 backdrop-blur-sm border border-white/10">
             <span className="font-semibold">{hoveredMeta.name}</span>
             <span className="mx-1.5 text-slate-400">·</span>
             <span className="text-slate-300">{hoveredMeta.getStatusLabel(house)}</span>
+          </div>
+        )}
+
+        {/* API status hover/selected detail card */}
+        {activeApiCard && !compact && (
+          <div className="absolute left-4 top-3 max-w-sm rounded-lg border border-white/15 bg-slate-950/92 p-3 text-xs text-slate-100 shadow-xl backdrop-blur-sm">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      activeApiCard.status === 'online' ? 'bg-emerald-400' : 'bg-red-400'
+                    }`}
+                  />
+                  <span className="truncate font-semibold text-white">
+                    {activeApiCard.keyName}
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate text-[11px] text-slate-400">
+                  {activeApiCard.providerLabel} · {activeApiCard.modelName || 'modelo padrão'}
+                </div>
+              </div>
+              {selectedApi && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedApi(null)}
+                  aria-label="Fechar detalhes da API"
+                  className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {activeApiCard.status === 'online' ? (
+              <div className="mt-2 text-[11px] text-emerald-300">
+                Ativa na casa
+                {typeof activeApiCard.latencyMs === 'number'
+                  ? ` · ${activeApiCard.latencyMs} ms`
+                  : ''}
+              </div>
+            ) : (
+              <div className="mt-2 space-y-2">
+                <div className="text-[11px] font-medium text-red-300">
+                  Offline / Erro no terreno vazio
+                </div>
+                {activeApiCard.error && (
+                  <p className="max-h-24 overflow-auto rounded bg-red-950/50 px-2 py-1.5 text-[11px] leading-relaxed text-red-200">
+                    {activeApiCard.error}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {selectedApi && onRetestApis && (
+              <button
+                type="button"
+                onClick={onRetestApis}
+                disabled={apiHealthTesting}
+                className="mt-2.5 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/15 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3 w-3 ${apiHealthTesting ? 'animate-spin' : ''}`} />
+                <span>{apiHealthTesting ? 'Testando…' : 'Testar novamente'}</span>
+              </button>
+            )}
           </div>
         )}
 

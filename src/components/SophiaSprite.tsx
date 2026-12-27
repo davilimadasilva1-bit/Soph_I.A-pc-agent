@@ -1,3 +1,4 @@
+import type { MouseEvent } from 'react';
 import { iso } from './IsometricPrimitives';
 import type { SophiaPose } from '../data/sophiaCharacter';
 
@@ -11,6 +12,22 @@ interface SophiaSpriteProps {
   teleportFlash: number; // 0..1 ring burst intensity
   isWorking?: boolean;
   isChatting?: boolean;
+  /** Optional overrides for autonomous API characters */
+  namePrefix?: string;
+  shirtColor?: string;
+  shirtDarkColor?: string;
+  sleeveBackColor?: string;
+  sleeveFrontColor?: string;
+  hairColor?: string;
+  hairDarkColor?: string;
+  skinColor?: string;
+  accentColor?: string;
+  scale?: number;
+  interactive?: boolean;
+  selected?: boolean;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+  onClick?: (e: MouseEvent) => void;
 }
 
 export function SophiaSprite({
@@ -23,6 +40,21 @@ export function SophiaSprite({
   teleportFlash,
   isWorking = false,
   isChatting = false,
+  namePrefix = 'soph_I.A',
+  shirtColor = '#2563eb',
+  shirtDarkColor = '#1d4ed8',
+  sleeveBackColor = '#3b82f6',
+  sleeveFrontColor = '#60a5fa',
+  hairColor = '#1e293b',
+  hairDarkColor = '#0f172a',
+  skinColor = '#f2c4a2',
+  accentColor: accentColorProp,
+  scale = 1,
+  interactive = false,
+  selected = false,
+  onMouseEnter,
+  onMouseLeave,
+  onClick,
 }: SophiaSpriteProps) {
   const base = iso(x, y, pose === 'sleeping' ? 0.62 : 0.02);
   const flip = facing === 'left' ? -1 : 1;
@@ -50,18 +82,26 @@ export function SophiaSprite({
   const sitOffsetY = isSitting ? 8 : 0;
   const headY = (isSitting ? -35 : -43) + bounce + sitOffsetY;
 
-  const badgeText = `soph_I.A · ${label}`;
-  const badgeWidth = Math.max(88, Math.min(230, badgeText.length * 6.0 + 18));
-  const badgeY = isSleeping ? base.y - 36 : base.y + headY - 24;
+  const badgeText = label ? `${namePrefix} · ${label}` : namePrefix;
+  const badgeWidth = Math.max(76, Math.min(230, badgeText.length * 6.0 + 18));
+  const badgeY = isSleeping
+    ? base.y - 36 * scale
+    : base.y + (headY - 24) * scale;
 
-  const accentColor = isWorking
-    ? '#38bdf8'
-    : isChatting
-      ? '#60a5fa'
-      : '#a78bfa';
+  const accentColor =
+    accentColorProp ||
+    (isWorking ? '#38bdf8' : isChatting ? '#60a5fa' : '#a78bfa');
 
   return (
-    <g style={{ pointerEvents: 'none' }}>
+    <g
+      style={{
+        pointerEvents: interactive ? 'auto' : 'none',
+        cursor: interactive ? 'pointer' : undefined,
+      }}
+      onMouseEnter={interactive ? onMouseEnter : undefined}
+      onMouseLeave={interactive ? onMouseLeave : undefined}
+      onClick={interactive ? onClick : undefined}
+    >
       {/* Teleport shimmer burst */}
       {teleportFlash > 0.02 && (
         <g>
@@ -87,13 +127,27 @@ export function SophiaSprite({
         </g>
       )}
 
+      {/* Selection halo for interactive API characters */}
+      {selected && (
+        <ellipse
+          cx={base.x}
+          cy={base.y + 1}
+          rx={18 * scale}
+          ry={9 * scale}
+          fill="none"
+          stroke={accentColor}
+          strokeWidth={2}
+          opacity={0.85}
+        />
+      )}
+
       {/* Ground shadow */}
       {!isSleeping && (
         <ellipse
           cx={base.x}
           cy={base.y + 1}
-          rx={isSitting ? 13 : 11}
-          ry={5.5}
+          rx={(isSitting ? 13 : 11) * scale}
+          ry={5.5 * scale}
           fill="#090c12"
           opacity={0.48}
         />
@@ -101,12 +155,12 @@ export function SophiaSprite({
 
       {isSleeping ? (
         /* Sleeping peacefully on the bed */
-        <g transform={`translate(${base.x}, ${base.y})`}>
+        <g transform={`translate(${base.x}, ${base.y}) scale(${scale})`}>
           {/* Pillow-rested head */}
-          <circle cx={-12} cy={-6} r={7.5} fill="#f2c4a2" />
-          <path d="M -19 -8 Q -12 -18 -5 -8 Q -7 -2 -17 -3 Z" fill="#1e293b" />
+          <circle cx={-12} cy={-6} r={7.5} fill={skinColor} />
+          <path d="M -19 -8 Q -12 -18 -5 -8 Q -7 -2 -17 -3 Z" fill={hairColor} />
           {/* Blanketed torso */}
-          <ellipse cx={6} cy={-2} rx={17} ry={8.5} fill="#60a5fa" />
+          <ellipse cx={6} cy={-2} rx={17} ry={8.5} fill={sleeveFrontColor} />
           <text
             x={-2}
             y={-18}
@@ -130,7 +184,7 @@ export function SophiaSprite({
         </g>
       ) : (
         /* Standing / Walking / Sitting / Working crisp flat-vector character */
-        <g transform={`translate(${base.x}, ${base.y}) scale(${flip}, 1)`}>
+        <g transform={`translate(${base.x}, ${base.y}) scale(${flip * scale}, ${scale})`}>
           {/* Legs */}
           {isSitting ? (
             <g>
@@ -170,16 +224,16 @@ export function SophiaSprite({
             y1={headY + 13}
             x2={isWorking ? -11 : -8}
             y2={headY + 23 - armWave}
-            stroke="#3b82f6"
+            stroke={sleeveBackColor}
             strokeWidth={4.2}
             strokeLinecap="round"
           />
 
-          {/* Torso (crisp blue jacket + white collar matching reference style) */}
+          {/* Torso */}
           <path
             d={`M -7 ${headY + 10} Q 0 ${headY + 7} 7 ${headY + 10} L 6 ${headY + 28} L -6 ${headY + 28} Z`}
-            fill="#2563eb"
-            stroke="#1d4ed8"
+            fill={shirtColor}
+            stroke={shirtDarkColor}
             strokeWidth={0.6}
           />
           <polygon
@@ -193,25 +247,25 @@ export function SophiaSprite({
             y1={headY + 13}
             x2={isWorking ? 11 : isInteracting ? 12 : 8}
             y2={isWorking ? headY + 20 + armWave : headY + 22 - armWave}
-            stroke="#60a5fa"
+            stroke={sleeveFrontColor}
             strokeWidth={4.2}
             strokeLinecap="round"
           />
 
           {/* Head */}
-          <circle cx={0} cy={headY} r={8.2} fill="#f2c4a2" />
-          {/* Stylish dark hair + ponytail */}
+          <circle cx={0} cy={headY} r={8.2} fill={skinColor} />
+          {/* Hair + ponytail */}
           <path
             d={`M -8.5 ${headY - 1} Q -8 ${headY - 11} 1 ${headY - 10.5} Q 9 ${headY - 10} 8.2 ${headY - 1} Q 4 ${headY - 5} -3 ${headY - 4} Z`}
-            fill="#1e293b"
+            fill={hairColor}
           />
-          <circle cx={-8.5} cy={headY - 1} r={3.6} fill="#0f172a" />
+          <circle cx={-8.5} cy={headY - 1} r={3.6} fill={hairDarkColor} />
           {/* Subtle eye */}
           <circle cx={3.6} cy={headY + 0.5} r={1.1} fill="#0f172a" />
         </g>
       )}
 
-      {/* Clean floating activity nameplate above soph_I.A */}
+      {/* Clean floating activity nameplate */}
       <g transform={`translate(${base.x}, ${badgeY})`}>
         <rect
           x={-badgeWidth / 2}

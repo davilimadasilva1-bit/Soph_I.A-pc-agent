@@ -7,6 +7,7 @@ import path from 'path';
 import express, { type Request, type Response } from 'express';
 import type {
   ApiFormat,
+  ApiHealthResult,
   McpServerConfig,
   PermissionPolicy,
   ProviderStatus,
@@ -697,6 +698,114 @@ app.post('/api/vault/test', async (req: Request, res: Response) => {
     res.status(400).json({
       ok: false,
       error: err instanceof Error ? err.message : 'Falha ao testar conexão com a API.',
+    });
+  }
+});
+
+let testAllInFlight: Promise<{ results: ApiHealthResult[]; testedAt: string }> | null = null;
+
+async function runTestAllVaultKeys(): Promise<{ results: ApiHealthResult[]; testedAt: string }> {
+  const entries = loadVault();
+  const testedAt = new Date().toISOString();
+  if (entries.length === 0) {
+    return { results: [], testedAt };
+  }
+
+  const results: ApiHealthResult[] = new Array(entries.length);
+  const CONCURRENCY = 4;
+  const TIMEOUT_MS = 15_000;
+  let nextIndex = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= entries.length) break;
+      const entry = entries[idx];
+      const providerLabel = entry.providerLabel || entry.provider;
+      const start = Date.now();
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+      try {
+        const res = await Promise.race([
+          testVaultApiConnection({
+            provider: entry.provider,
+            providerLabel,
+            apiFormat: entry.apiFormat,
+            endpointUrl: entry.endpointUrl,
+            modelName: entry.modelName,
+            apiKey: entry.encryptedKey,
+            extraHeaders: entry.extraHeaders,
+          }),
+          new Promise<never>((_resolve, reject) => {
+            timeoutHandle = setTimeout(
+              () => reject(new Error('Tempo esgotado (15s) ao testar a API.')),
+              TIMEOUT_MS
+            );
+          }),
+        ]);
+        results[idx] = {
+          id: entry.id,
+          keyName: entry.keyName || providerLabel,
+          provider: entry.provider,
+          providerLabel,
+          modelName: res.modelName || entry.modelName,
+          status: 'online',
+          latencyMs: res.latencyMs ?? Date.now() - start,
+          testedAt: new Date().toISOString(),
+        };
+      } catch (err: unknown) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : 'Falha desconhecida ao testar a API.';
+        results[idx] = {
+          id: entry.id,
+          keyName: entry.keyName || providerLabel,
+          provider: entry.provider,
+          providerLabel,
+          modelName: entry.modelName,
+          status: 'error',
+          latencyMs: Date.now() - start,
+          error: errMsg,
+          testedAt: new Date().toISOString(),
+        };
+        try {
+          recordErrorLog({
+            source: 'agent',
+            title: `API inativa: ${entry.keyName || providerLabel}`,
+            message: errMsg,
+            target: `${providerLabel} · ${entry.modelName || 'modelo padrão'}`,
+          });
+        } catch {
+          // ignore logging errors
+        }
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, entries.length) }, () => worker())
+  );
+
+  return { results, testedAt: new Date().toISOString() };
+}
+
+app.post('/api/vault/test-all', async (_req: Request, res: Response) => {
+  try {
+    if (!testAllInFlight) {
+      testAllInFlight = runTestAllVaultKeys().finally(() => {
+        testAllInFlight = null;
+      });
+    }
+    const payload = await testAllInFlight;
+    res.json(payload);
+  } catch (err: unknown) {
+    res.status(500).json({
+      results: [],
+      testedAt: new Date().toISOString(),
+      error: err instanceof Error ? err.message : 'Falha ao testar as APIs salvas.',
     });
   }
 });

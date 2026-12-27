@@ -668,18 +668,22 @@ async function callProviderModel(
   runtime: AgentRuntimeConfig,
   messages: UnifiedMessage[],
   includeTools = true,
-  onStatus?: (label: string) => void
+  onStatus?: (label: string) => void,
+  options?: { minimalTest?: boolean }
 ): Promise<{
   text: string;
   calls: UnifiedToolCall[];
   geminiContent?: Content;
 }> {
+  const isMinimalTest = Boolean(options?.minimalTest);
   const isLocal = runtime.apiFormat === 'openai_compatible' && isLocalLlmEndpoint(runtime.endpointUrl);
-  const systemInstruction = isLocal
-    ? buildLocalSystemInstruction(runtime)
-    : buildSystemInstruction(runtime);
+  const systemInstruction = isMinimalTest
+    ? ''
+    : isLocal
+      ? buildLocalSystemInstruction(runtime)
+      : buildSystemInstruction(runtime);
   const rawMaxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
-  const maxTokens = isLocal ? Math.min(rawMaxTokens, 1024) : rawMaxTokens;
+  const maxTokens = isMinimalTest ? 8 : isLocal ? Math.min(rawMaxTokens, 1024) : rawMaxTokens;
   const effectiveMessages = compactMessagesForCall(runtime, messages);
 
   if (runtime.apiFormat === 'gemini') {
@@ -710,7 +714,7 @@ async function callProviderModel(
 
     const declarations = includeTools ? getActiveGeminiDeclarations() : [];
     const baseConfig = {
-      systemInstruction,
+      ...(systemInstruction ? { systemInstruction } : {}),
       maxOutputTokens: maxTokens,
       tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
     };
@@ -790,7 +794,7 @@ async function callProviderModel(
     const body: Record<string, unknown> = {
       model: runtime.modelName,
       max_tokens: maxTokens,
-      system: systemInstruction,
+      ...(systemInstruction ? { system: systemInstruction } : {}),
       messages: apiMessages,
     };
     if (tools.length > 0) {
@@ -843,9 +847,9 @@ async function callProviderModel(
 
   // OpenAI-Compatible (xAI Grok, Groq, OpenAI, DeepSeek, OpenRouter, Mistral AI, Custom/Ollama/Local)
   const endpoint = normalizeOpenAiEndpoint(runtime.endpointUrl);
-  const apiMessages: Array<Record<string, unknown>> = [
-    { role: 'system', content: systemInstruction },
-  ];
+  const apiMessages: Array<Record<string, unknown>> = systemInstruction
+    ? [{ role: 'system', content: systemInstruction }]
+    : [];
 
   for (const m of effectiveMessages) {
     if (m.role === 'user') {
@@ -1617,8 +1621,10 @@ export async function testVaultApiConnection(params: {
 
   const result = await callProviderModel(
     runtime,
-    [{ role: 'user', text: 'Responda apenas: OK' }],
-    false
+    [{ role: 'user', text: 'OK' }],
+    false,
+    undefined,
+    { minimalTest: true }
   );
 
   return {

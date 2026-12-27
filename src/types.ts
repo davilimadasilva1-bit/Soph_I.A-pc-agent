@@ -382,6 +382,20 @@ export interface VaultKeySummary {
   hasKey: boolean;
 }
 
+export type ApiHealthStatus = 'pending' | 'online' | 'error';
+
+export interface ApiHealthResult {
+  id: string;
+  keyName: string;
+  provider: VaultProviderId;
+  providerLabel: string;
+  modelName: string;
+  status: ApiHealthStatus;
+  latencyMs?: number;
+  error?: string;
+  testedAt: string;
+}
+
 export interface SystemStatus {
   appName: string;
   platform: string;

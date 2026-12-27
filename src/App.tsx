@@ -15,7 +15,7 @@ import {
   Zap,
   Layers,
 } from 'lucide-react';
-import type { ChatConversation, ChatMessage, SystemStatus } from './types';
+import type { ApiHealthResult, ChatConversation, ChatMessage, SystemStatus } from './types';
 import { AgentView } from './components/AgentView';
 import { FilesView } from './components/FilesView';
 import { McpView } from './components/McpView';
@@ -102,6 +102,9 @@ export default function App() {
   const [chatTriggerKey, setChatTriggerKey] = useState(0);
   const [chatPrefillText, setChatPrefillText] = useState<string | null>(null);
   const [chatPrefillKey, setChatPrefillKey] = useState(0);
+  const [apiHealthResults, setApiHealthResults] = useState<ApiHealthResult[]>([]);
+  const [apiHealthTesting, setApiHealthTesting] = useState(false);
+  const startupApiTestDoneRef = useRef(false);
 
   const [conversations, setConversations] = useState<ChatConversation[]>(() =>
     loadStoredConversations()
@@ -195,9 +198,38 @@ export default function App() {
     }
   }, []);
 
+  const testAllApis = useCallback(async () => {
+    setApiHealthTesting(true);
+    try {
+      const res = await fetch('/api/vault/test-all', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as { results?: ApiHealthResult[] };
+        if (Array.isArray(data.results)) {
+          setApiHealthResults(data.results);
+        }
+        // Refresh error badge count in sidebar if any API failed
+        loadStatus();
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setApiHealthTesting(false);
+    }
+  }, [loadStatus]);
+
   useEffect(() => {
     loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (!status || startupApiTestDoneRef.current) return;
+    startupApiTestDoneRef.current = true;
+    if ((status.vaultKeys?.length || 0) > 0) {
+      testAllApis();
+    } else {
+      setApiHealthResults([]);
+    }
+  }, [status, testAllApis]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -473,6 +505,9 @@ export default function App() {
               providers={status.providers}
               primaryKey={status.primaryKey}
               vaultKeys={status.vaultKeys}
+              apiHealthResults={apiHealthResults}
+              apiHealthTesting={apiHealthTesting}
+              onRetestApis={testAllApis}
               messages={activeMessages}
               tokenSaver={tokenSaver}
               maxSteps={maxSteps}

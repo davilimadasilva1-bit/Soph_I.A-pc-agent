@@ -15,7 +15,7 @@ export interface RoomDefinition {
   viewBox: string;
 }
 
-export const OVERVIEW_VIEWBOX = '30 10 1630 925';
+export const OVERVIEW_VIEWBOX = '15 10 1645 925';
 
 export const ROOM_DEFINITIONS: RoomDefinition[] = [
   { id: 'games', label: 'Sala de jogos', wallColor: '#ff8b6b', viewBox: '270 30 540 345' },

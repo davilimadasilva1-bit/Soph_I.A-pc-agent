@@ -16,7 +16,7 @@ import {
   PanelRight,
   Maximize2,
 } from 'lucide-react';
-import type { ChatMessage, ProviderStatus, SystemStatus } from '../types';
+import type { ApiHealthResult, ChatMessage, ProviderStatus, SystemStatus } from '../types';
 import { InteractiveHouseView } from './InteractiveHouseView';
 import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
 
@@ -29,6 +29,9 @@ interface AgentViewProps {
   providers: ProviderStatus[];
   primaryKey?: SystemStatus['primaryKey'];
   vaultKeys?: SystemStatus['vaultKeys'];
+  apiHealthResults?: ApiHealthResult[];
+  apiHealthTesting?: boolean;
+  onRetestApis?: () => void;
   messages: ChatMessage[];
   tokenSaver: boolean;
   maxSteps: number;
@@ -45,6 +48,9 @@ export function AgentView({
   providers,
   primaryKey,
   vaultKeys = [],
+  apiHealthResults = [],
+  apiHealthTesting = false,
+  onRetestApis,
   messages,
   tokenSaver,
   maxSteps,
@@ -569,6 +575,9 @@ export function AgentView({
             sophiaMode={sophiaMode}
             sophiaStatusText={activityLabel}
             topBarLeft={renderViewSwitcher('dark')}
+            apiHealthResults={apiHealthResults}
+            apiHealthTesting={apiHealthTesting}
+            onRetestApis={onRetestApis}
           />
         </div>
 
@@ -1106,6 +1115,8 @@ export function AgentView({
               sophiaStatusText={activityLabel}
               onOpenChat={() => {}}
               onExpand={() => setViewMode('house')}
+              apiHealthResults={apiHealthResults}
+              apiHealthTesting={apiHealthTesting}
             />
           </div>
         )}
