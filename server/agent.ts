@@ -10,6 +10,7 @@ import type {
 import { appendAuditLog, loadMcpServers, loadPolicy } from './storage.ts';
 import { getCapabilityDecision, isExtensionProtected, resolveTargetPath } from './policy.ts';
 import { readFileSafe } from './filesystem.ts';
+import { recordErrorLog } from './errorLog.ts';
 import {
   executeMcpTool,
   getActiveAnthropicTools,
@@ -271,6 +272,212 @@ function buildSystemInstruction(runtime: AgentRuntimeConfig): string {
   return lines.join('\n');
 }
 
+function isLocalLlmEndpoint(url: string): boolean {
+  try {
+    const parsed = new URL(normalizeOpenAiEndpoint(url));
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]' || host === '0.0.0.0';
+  } catch {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(url.trim());
+  }
+}
+
+function buildLocalSystemInstruction(runtime: AgentRuntimeConfig): string {
+  const policy = loadPolicy();
+  return [
+    'Você é a soph_I.A, assistente técnica local para arquivos, MCP e CLI. NUNCA use outro nome.',
+    'Responda em Português (Brasil), de forma curta, direta e objetiva.',
+    `Workspace padrão: C:\\Users\\davi1\\Documents\\soph_I.A-Workspace | Escopo: ${policy.scopeMode}.`,
+    'Use ferramentas reais para ler/listar/editar/apagar arquivos (nunca invente caminhos). Em arquivos grandes, use search_in_files ou read_file com startLine/endLine.',
+    'Nunca apague arquivos permanentemente: use a lixeira segura (soft delete).',
+    `Limite de etapas: ${runtime.maxSteps} | Máx. resposta: ${runtime.maxOutputChars} chars.`,
+  ].join('\n');
+}
+
+function stripThinkTags(raw: string): string {
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function compactSchemaDescriptions(schema: unknown): unknown {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map(compactSchemaDescriptions);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(schema as Record<string, unknown>)) {
+    if (k === 'description' && typeof v === 'string') {
+      const firstSentence = v.split(/[.\n]/)[0].trim();
+      out[k] = firstSentence.slice(0, 72);
+    } else if (v && typeof v === 'object') {
+      out[k] = compactSchemaDescriptions(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function buildCompactOpenAiTools(
+  tools: ReturnType<typeof getActiveOpenAiTools>
+): ReturnType<typeof getActiveOpenAiTools> {
+  return tools.map((t) => ({
+    type: 'function' as const,
+    function: {
+      name: t.function.name,
+      description: t.function.description.split(/[.\n]/)[0].trim().slice(0, 88),
+      parameters: compactSchemaDescriptions(t.function.parameters) as Record<string, unknown>,
+    },
+  }));
+}
+
+function isSimpleConversationalPrompt(messages: UnifiedMessage[]): boolean {
+  if (messages.some((m) => m.role === 'assistant_calls' || m.role === 'tool_results')) {
+    return false;
+  }
+  const last = [...messages].reverse().find((m) => m.role === 'user');
+  if (!last || last.role !== 'user') return false;
+  const text = last.text.trim().toLowerCase();
+  if (!text || text.length > 60) return false;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length > 8) return false;
+  // Never skip tools when any action, path, file, web, or command cue appears
+  if (
+    /[\\/.:]|arquiv|pasta|diret[oó]r|ler|leia|abr|cri|edit|apag|exclu|delet|busc|procur|baix|download|cmd|cli|comand|script|python|bat|ps1|process|ram|cpu|janela|clipboard|site|url|http|link|pagina|p[aá]gina|workspace|modelo|gguf|lista|mostr|faz|faça|faca|execut|rod/.test(
+      text
+    )
+  ) {
+    return false;
+  }
+  return /^(oi+|ol[aá]+|e\s*a[ií]|salve|fala|hey|hello|hi|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+(bem|bom|certo)\??|como\s+(vai|est[aá])\??|obrigad[oa]|valeu|vlw|tchau|at[eé]\s+(mais|logo)|quem\s+[eé]\s+voc[eê]\??|qual\s+(o\s+)?seu\s+nome\??|ok|blz|beleza|show|legal|teste?|testando|vc\s+t[aá]\s+a[ií]\??)[\s!?.,]*$/i.test(
+    text
+  );
+}
+
+interface ParsedOpenAiStreamResult {
+  text: string;
+  calls: UnifiedToolCall[];
+}
+
+async function readOpenAiSseStream(
+  res: Response,
+  resetInactivity: () => void,
+  onStatus?: (label: string) => void
+): Promise<ParsedOpenAiStreamResult> {
+  if (!res.body) {
+    return { text: '', calls: [] };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let contentText = '';
+  let reasoningText = '';
+  let chunkCount = 0;
+  let lastStatusAt = 0;
+  const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+  const processDataLine = (payload: string) => {
+    const trimmed = payload.trim();
+    if (!trimmed || trimmed === '[DONE]') return;
+    let parsed: {
+      error?: { message?: string } | string;
+      choices?: Array<{
+        delta?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+    };
+    try {
+      parsed = JSON.parse(trimmed) as typeof parsed;
+    } catch {
+      return;
+    }
+    if (parsed.error) {
+      const msg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error.message || 'Erro no stream do modelo local.';
+      throw new Error(msg);
+    }
+    const delta = parsed.choices?.[0]?.delta;
+    if (!delta) return;
+    if (typeof delta.content === 'string') {
+      contentText += delta.content;
+      chunkCount += 1;
+    }
+    if (typeof delta.reasoning_content === 'string') {
+      reasoningText += delta.reasoning_content;
+      chunkCount += 1;
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        const entry = toolCallMap.get(idx) || { id: '', name: '', arguments: '' };
+        if (tc.id) entry.id = tc.id;
+        if (tc.function?.name) entry.name += tc.function.name;
+        if (tc.function?.arguments) entry.arguments += tc.function.arguments;
+        toolCallMap.set(idx, entry);
+      }
+      chunkCount += 1;
+    }
+
+    const now = Date.now();
+    if (onStatus && chunkCount > 0 && now - lastStatusAt > 650) {
+      lastStatusAt = now;
+      if (toolCallMap.size > 0) {
+        onStatus('preparando ferramenta...');
+      } else {
+        onStatus(`gerando resposta (${chunkCount} tokens)...`);
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    resetInactivity();
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIdx = buffer.indexOf('\n');
+    while (newlineIdx !== -1) {
+      const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
+      buffer = buffer.slice(newlineIdx + 1);
+      if (line.startsWith('data:')) {
+        processDataLine(line.slice(5));
+      }
+      newlineIdx = buffer.indexOf('\n');
+    }
+  }
+  const rest = buffer.trim();
+  if (rest.startsWith('data:')) {
+    processDataLine(rest.slice(5));
+  }
+
+  const cleanedContent = stripThinkTags(contentText);
+  const finalText = cleanedContent || stripThinkTags(reasoningText);
+  const calls: UnifiedToolCall[] = Array.from(toolCallMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => {
+      let parsedArgs: Record<string, unknown> = {};
+      if (tc.arguments) {
+        try {
+          parsedArgs = JSON.parse(tc.arguments) as Record<string, unknown>;
+        } catch {
+          parsedArgs = {};
+        }
+      }
+      return {
+        id: tc.id || crypto.randomUUID(),
+        name: tc.name || 'unknown_tool',
+        args: parsedArgs,
+      };
+    });
+
+  return { text: finalText, calls };
+}
+
 function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
   const name = call.name || 'unknown_tool';
   const args = (call.args || {}) as Record<string, unknown>;
@@ -460,14 +667,19 @@ function compactMessagesForCall(
 async function callProviderModel(
   runtime: AgentRuntimeConfig,
   messages: UnifiedMessage[],
-  includeTools = true
+  includeTools = true,
+  onStatus?: (label: string) => void
 ): Promise<{
   text: string;
   calls: UnifiedToolCall[];
   geminiContent?: Content;
 }> {
-  const systemInstruction = buildSystemInstruction(runtime);
-  const maxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
+  const isLocal = runtime.apiFormat === 'openai_compatible' && isLocalLlmEndpoint(runtime.endpointUrl);
+  const systemInstruction = isLocal
+    ? buildLocalSystemInstruction(runtime)
+    : buildSystemInstruction(runtime);
+  const rawMaxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
+  const maxTokens = isLocal ? Math.min(rawMaxTokens, 1024) : rawMaxTokens;
   const effectiveMessages = compactMessagesForCall(runtime, messages);
 
   if (runtime.apiFormat === 'gemini') {
@@ -664,7 +876,10 @@ async function callProviderModel(
     }
   }
 
-  const tools = includeTools ? getActiveOpenAiTools() : [];
+  const shouldAttachTools =
+    includeTools && !(isLocal && isSimpleConversationalPrompt(effectiveMessages));
+  const rawTools = shouldAttachTools ? getActiveOpenAiTools() : [];
+  const tools = isLocal ? buildCompactOpenAiTools(rawTools) : rawTools;
   const body: Record<string, unknown> = {
     model: runtime.modelName,
     messages: apiMessages,
@@ -672,6 +887,11 @@ async function callProviderModel(
   };
   if (tools.length > 0) {
     body.tools = tools;
+  }
+  if (isLocal) {
+    body.stream = true;
+    body.temperature = 0.2;
+    body.chat_template_kwargs = { enable_thinking: false };
   }
 
   const headers: Record<string, string> = {
@@ -682,71 +902,125 @@ async function callProviderModel(
     headers.Authorization = `Bearer ${runtime.apiKey}`;
   }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
-
-  const rawBody = await res.text().catch(() => '');
-  let data: {
-    error?: { message?: string } | string;
-    message?: string;
-    detail?: string;
-    title?: string;
-    choices?: Array<{
-      message?: {
-        content?: string | null;
-        reasoning_content?: string | null;
-        tool_calls?: Array<{
-          id?: string;
-          function?: { name?: string; arguments?: string };
-        }>;
-      };
-    }>;
-  } = {};
-
-  if (rawBody) {
-    try {
-      data = JSON.parse(rawBody) as typeof data;
-    } catch {
-      // plain text error body
-    }
-  }
-
-  if (!res.ok) {
-    const errMsg =
-      typeof data?.error === 'string'
-        ? data.error
-        : data?.error?.message ||
-          data?.detail ||
-          data?.message ||
-          data?.title ||
-          rawBody.trim().slice(0, 240) ||
-          `Erro HTTP ${res.status} em ${endpoint}`;
-    throw new Error(`${runtime.providerLabel}: ${errMsg}`);
-  }
-
-  const msg = data.choices?.[0]?.message;
-  const text = (msg?.content || msg?.reasoning_content || '').trim();
-  const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-  const calls: UnifiedToolCall[] = rawCalls.map((tc) => {
-    let parsedArgs: Record<string, unknown> = {};
-    if (tc.function?.arguments) {
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
-    }
-    return {
-      id: tc.id || crypto.randomUUID(),
-      name: tc.function?.name || 'unknown_tool',
-      args: parsedArgs,
+  const sendOpenAiRequest = async (payload: Record<string, unknown>) => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inactivityMs = isLocal ? 180000 : 120000;
+    const resetInactivity = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        controller.abort(
+          new Error(
+            isLocal
+              ? 'O modelo local ficou sem responder por 3 minutos. Verifique se o PC está sobrecarregado ou tente diminuir o Contexto (tokens) / usar CPU.'
+              : `Tempo limite excedido ao aguardar resposta de ${runtime.providerLabel}.`
+          )
+        );
+      }, inactivityMs);
     };
-  });
 
-  return { text, calls };
+    resetInactivity();
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && isLocal && contentType.includes('text/event-stream')) {
+        resetInactivity();
+        return await readOpenAiSseStream(res, resetInactivity, onStatus);
+      }
+
+      const rawBody = await res.text().catch(() => '');
+      let data: {
+        error?: { message?: string } | string;
+        message?: string;
+        detail?: string;
+        title?: string;
+        choices?: Array<{
+          message?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            tool_calls?: Array<{
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+      } = {};
+
+      if (rawBody) {
+        try {
+          data = JSON.parse(rawBody) as typeof data;
+        } catch {
+          // plain text error body
+        }
+      }
+
+      if (!res.ok) {
+        const errMsg =
+          typeof data?.error === 'string'
+            ? data.error
+            : data?.error?.message ||
+              data?.detail ||
+              data?.message ||
+              data?.title ||
+              rawBody.trim().slice(0, 240) ||
+              `Erro HTTP ${res.status} em ${endpoint}`;
+        throw new Error(`${runtime.providerLabel}: ${errMsg}`);
+      }
+
+      const msg = data.choices?.[0]?.message;
+      const cleanedContent = stripThinkTags(msg?.content || '');
+      const text = cleanedContent || stripThinkTags(msg?.reasoning_content || '');
+      const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      const calls: UnifiedToolCall[] = rawCalls.map((tc) => {
+        let parsedArgs: Record<string, unknown> = {};
+        if (tc.function?.arguments) {
+          try {
+            parsedArgs = JSON.parse(tc.function.arguments) as Record<string, unknown>;
+          } catch {
+            parsedArgs = {};
+          }
+        }
+        return {
+          id: tc.id || crypto.randomUUID(),
+          name: tc.function?.name || 'unknown_tool',
+          args: parsedArgs,
+        };
+      });
+
+      return { text, calls };
+    } catch (err: unknown) {
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+        throw controller.signal.reason;
+      }
+      if (isLocal && err instanceof Error && /fetch failed|ECONNREFUSED|socket/i.test(err.message)) {
+        throw new Error(
+          `Não foi possível conectar ao motor local em ${endpoint}. Verifique na aba "Chaves de API" se o Nemotron está iniciado (Rodando).`
+        );
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await sendOpenAiRequest(body);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    // Fallback if a custom local server rejects chat_template_kwargs
+    if (isLocal && body.chat_template_kwargs && /chat_template|unknown|unexpected|invalid/i.test(msg)) {
+      const retryBody = { ...body };
+      delete retryBody.chat_template_kwargs;
+      return await sendOpenAiRequest(retryBody);
+    }
+    throw err;
+  }
 }
 
 function shortTargetLabel(raw: unknown): string {
@@ -861,6 +1135,12 @@ async function processToolQueue(
         status: 'denied',
         detail: securityBlock,
       });
+      recordErrorLog({
+        source: 'mcp',
+        title: `MCP bloqueado: ${name}`,
+        message: securityBlock,
+        target: `${name} → ${String(args.path || args.command || '.')}`.slice(0, 200),
+      });
       collectedResults.push({ callId: call.id, name, response: { error: securityBlock } });
       traces.push({
         id: crypto.randomUUID(),
@@ -881,6 +1161,12 @@ async function processToolQueue(
         target: String(args.path || args.command || '.'),
         status: 'denied',
         detail: reason,
+      });
+      recordErrorLog({
+        source: 'mcp',
+        title: `MCP negado: ${name}`,
+        message: reason,
+        target: `${name} → ${String(args.path || args.command || '.')}`.slice(0, 200),
       });
       collectedResults.push({ callId: call.id, name, response: { error: reason } });
       traces.push({
@@ -1071,7 +1357,7 @@ async function continueAgentLoop(
     }
 
     onStatus?.(step === 0 ? 'pensando...' : 'analisando resultados...');
-    const res = await callProviderModel(runtime, messages, true);
+    const res = await callProviderModel(runtime, messages, true, onStatus);
 
     if (res.calls.length > 0) {
       const updatedMessages: UnifiedMessage[] = [
@@ -1147,8 +1433,13 @@ export async function runAgentChat(
     tokenSaver,
     requestedMaxSteps
   );
+  const isLocal =
+    runtime.apiFormat === 'openai_compatible' && isLocalLlmEndpoint(runtime.endpointUrl);
+  const contextLimit = isLocal
+    ? Math.max(1, Math.min(runtime.maxContextMessages || 6, 8))
+    : Math.max(1, runtime.maxContextMessages || 14);
   const filtered = history.filter((m) => m.text.trim().length > 0);
-  const sliced = filtered.slice(-Math.max(1, runtime.maxContextMessages || 14));
+  const sliced = filtered.slice(-contextLimit);
 
   const messages: UnifiedMessage[] = sliced.map((m, idx) => {
     const keepFull = !tokenSaver || idx >= sliced.length - 4;

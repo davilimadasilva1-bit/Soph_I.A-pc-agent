@@ -396,6 +396,7 @@ export interface SystemStatus {
     trashCount: number;
     activeMcpServers: number;
     auditEvents: number;
+    errorLogNewCount?: number;
   };
 }
 
@@ -512,4 +513,57 @@ declare global {
     kernoDesktop?: SophiaDesktopBridge;
   }
 }
+
+export type ErrorLogSource =
+  | 'mcp'
+  | 'cli'
+  | 'agent'
+  | 'updater'
+  | 'server'
+  | 'frontend';
+
+export type ErrorLogCategory =
+  | 'timeout'
+  | 'http_auth'
+  | 'not_found'
+  | 'permission'
+  | 'cli_exit'
+  | 'mcp_tool'
+  | 'network'
+  | 'syntax_runtime'
+  | 'update'
+  | 'other';
+
+export type ErrorLogSeverity = 'warning' | 'error' | 'critical';
+
+export type ErrorLogStatus = 'new' | 'sent' | 'resolved';
+
+export interface ErrorLogGroup {
+  id: string;
+  fingerprint: string;
+  source: ErrorLogSource;
+  category: ErrorLogCategory;
+  severity: ErrorLogSeverity;
+  title: string;
+  message: string;
+  summary: string;
+  suggestedHint: string;
+  detail?: string;
+  target?: string;
+  exitCode?: number;
+  statusCode?: number;
+  count: number;
+  status: ErrorLogStatus;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastSentAt?: string;
+}
+
+export interface ErrorLogDigestResponse {
+  digestText: string;
+  groupIds: string[];
+  groupCount: number;
+  totalOccurrences: number;
+}
+
 

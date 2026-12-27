@@ -2,6 +2,7 @@ import { Type, type FunctionDeclaration, type Schema } from '@google/genai';
 import type { CapabilityKey, McpServerConfig, RiskLevel } from '../src/types.ts';
 import { loadMcpServers, loadPolicy, loadTrashItems } from './storage.ts';
 import { getCapabilityDecision } from './policy.ts';
+import { recordErrorLog } from './errorLog.ts';
 import {
   deleteFileSafe,
   editFileReplaceSafe,
@@ -487,6 +488,7 @@ export async function executeMcpTool(
 ): Promise<unknown> {
   const compact = Boolean(options?.compact);
 
+  const runTool = async (): Promise<unknown> => {
   switch (name) {
     case 'list_directory': {
       const res = listDirectory(String(args.path || '.'));
@@ -681,5 +683,24 @@ export async function executeMcpTool(
       }
       throw new Error(`Ferramenta MCP desconhecida: ${name}`);
     }
+  }
+  };
+
+  try {
+    return await runTool();
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const detail = err instanceof Error ? err.stack || err.message : String(err);
+    const targetHint =
+      String(args.path || args.command || args.url || args.target || args.query || '').trim() ||
+      name;
+    recordErrorLog({
+      source: 'mcp',
+      title: `MCP: ${name}`,
+      message,
+      detail,
+      target: `${name} → ${targetHint}`.slice(0, 200),
+    });
+    throw err;
   }
 }

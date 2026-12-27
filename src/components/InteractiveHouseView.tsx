@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   RotateCcw,
-  Sun,
-  Moon,
   Volume2,
   VolumeX,
   MessageSquare,
@@ -93,6 +91,7 @@ interface InteractiveHouseViewProps {
   sophiaStatusText?: string;
   compact?: boolean;
   onExpand?: () => void;
+  topBarLeft?: ReactNode;
 }
 
 function loadHouseState(): HouseState {
@@ -114,6 +113,7 @@ export function InteractiveHouseView({
   sophiaStatusText,
   compact = false,
   onExpand,
+  topBarLeft,
 }: InteractiveHouseViewProps) {
   const [house, setHouse] = useState<HouseState>(() => loadHouseState());
   const [activeRoom, setActiveRoom] = useState<RoomId>(() =>
@@ -457,24 +457,6 @@ export function InteractiveHouseView({
     playObjectSound(meta.soundType, soundEnabled);
   };
 
-  const setAllLights = (on: boolean) => {
-    setHouse((prev) => ({
-      ...prev,
-      floorLampOn: on,
-      nightLampOn: on,
-      stringLightsOn: on,
-      gamingPcOn: on,
-      arcadeOn: on ? prev.arcadeOn : false,
-      livingTvChannel: on ? (prev.livingTvChannel || 1) : 0,
-      gameTvChannel: on ? (prev.gameTvChannel || 1) : 0,
-      officeDesksNorthOn: on,
-      officeDesksSouthOn: on,
-      officeExecOn: on,
-      officeTvChannel: on ? (prev.officeTvChannel || 1) : 0,
-    }));
-    playObjectSound('light', soundEnabled);
-  };
-
   const resetHouse = () => {
     setHouse(INITIAL_HOUSE_STATE);
     setActiveRoom('overview');
@@ -639,8 +621,6 @@ export function InteractiveHouseView({
   const gameTvScreenColors = ['#181c26', '#2563eb', '#10b981', '#ec4899'];
   const livingTvScreenColors = ['#181c26', '#1e3a8a', '#7c3aed', '#0284c7'];
 
-  const anyLightOn = house.floorLampOn || house.nightLampOn || house.stringLightsOn;
-
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#11151d] text-slate-100">
       {/* Compact Live Office Header OR Full Room Focus & Actions Toolbar */}
@@ -664,44 +644,9 @@ export function InteractiveHouseView({
           )}
         </div>
       ) : (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#141923] px-4 py-2">
-          <div
-            role="tablist"
-            aria-label="Cômodos da casa"
-            className="flex flex-wrap items-center gap-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeRoom === 'overview'}
-              onClick={() => setActiveRoom('overview')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                activeRoom === 'overview'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
-              }`}
-            >
-              Visão geral
-            </button>
-            {ROOM_DEFINITIONS.map((room) => {
-              const active = activeRoom === room.id;
-              return (
-                <button
-                  key={room.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveRoom(room.id)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-white/15 text-white'
-                      : 'text-slate-400 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  {room.label}
-                </button>
-              );
-            })}
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#141923] px-5">
+          <div className="flex items-center gap-2 min-w-0">
+            {topBarLeft}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -728,15 +673,6 @@ export function InteractiveHouseView({
             </button>
             <button
               type="button"
-              onClick={() => setAllLights(!anyLightOn)}
-              title={anyLightOn ? 'Apagar todas as luzes' : 'Acender todas as luzes'}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
-            >
-              {anyLightOn ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
-              <span>{anyLightOn ? 'Apagar luzes' : 'Acender luzes'}</span>
-            </button>
-            <button
-              type="button"
               onClick={() => setSoundEnabled((v) => !v)}
               title={soundEnabled ? 'Desativar som' : 'Ativar som'}
               aria-label={soundEnabled ? 'Desativar som' : 'Ativar som'}
@@ -753,14 +689,16 @@ export function InteractiveHouseView({
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={onOpenChat}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 text-[11px] font-medium text-blue-200 transition-colors hover:bg-blue-600/35 whitespace-nowrap shrink-0"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Abrir chat</span>
-            </button>
+            {!topBarLeft && (
+              <button
+                type="button"
+                onClick={onOpenChat}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/20 px-2.5 text-[11px] font-medium text-blue-200 transition-colors hover:bg-blue-600/35 whitespace-nowrap shrink-0"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>Abrir chat</span>
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -68,16 +68,15 @@ import {
   startUpdateDownload,
 } from './server/updater.ts';
 import {
-  discoverLocalEngines,
-  discoverLocalGgufModels,
-  getLocalLlmStatus,
-  importLocalEngine,
-  installEmbeddedEngine,
-  maybeAutoStartLocalLlm,
-  saveLocalLlmConfig,
-  startLocalLlm,
-  stopLocalLlm,
-} from './server/localLlm.ts';
+  clearErrorLogs,
+  deleteErrorLog,
+  getNewErrorLogCount,
+  listErrorLogs,
+  buildIncrementalErrorDigest,
+  recordErrorLog,
+  updateErrorLogStatus,
+} from './server/errorLog.ts';
+import { stopLocalLlm } from './server/localLlm.ts';
 
 ensureInitialized();
 
@@ -184,6 +183,7 @@ app.get('/api/status', (_req: Request, res: Response) => {
       trashCount: trash.length,
       activeMcpServers: mcpServers.filter((s: McpServerConfig) => s.enabled).length,
       auditEvents: audit.length,
+      errorLogNewCount: getNewErrorLogCount(),
     },
   });
 });
@@ -580,13 +580,29 @@ app.post('/api/cli/run', async (req: Request, res: Response) => {
       return;
     }
     if (getCapabilityDecision('runCli') === 'deny') {
-      res.status(403).json({ error: 'Terminal CLI bloqueado nas Configurações.' });
+      const reason = 'Terminal CLI bloqueado nas Configurações.';
+      recordErrorLog({
+        source: 'cli',
+        title: 'CLI bloqueado pela política',
+        message: reason,
+        target: command,
+        statusCode: 403,
+      });
+      res.status(403).json({ error: reason });
       return;
     }
     const result = await executeCliCommandSafe(command, cwd, 'user');
     res.json(result);
   } catch (err: unknown) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao executar comando.' });
+    const message = err instanceof Error ? err.message : 'Erro ao executar comando.';
+    recordErrorLog({
+      source: 'cli',
+      title: 'Erro no Terminal CLI',
+      message,
+      target: typeof req.body?.command === 'string' ? req.body.command : undefined,
+      detail: err instanceof Error ? err.stack : undefined,
+    });
+    res.status(400).json({ error: message });
   }
 });
 
@@ -745,6 +761,13 @@ app.post('/api/mcp/:id/sync', async (req: Request, res: Response) => {
     res.json({ ok: true, server: updatedServer, servers: updated });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Falha ao conectar ao servidor MCP externo.';
+    recordErrorLog({
+      source: 'mcp',
+      title: `Falha ao sincronizar MCP: ${target.name}`,
+      message: msg,
+      target: target.name,
+      detail: err instanceof Error ? err.stack : undefined,
+    });
     const updatedServer: McpServerConfig = {
       ...target,
       lastError: msg,
@@ -835,6 +858,13 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       writeLine({ type: 'result', data: output });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
+      recordErrorLog({
+        source: 'agent',
+        title: 'Erro no Assistente IA',
+        message,
+        target: model || apiKeyId || 'chat',
+        detail: err instanceof Error ? err.stack : undefined,
+      });
       writeLine({ type: 'error', error: message });
     } finally {
       res.end();
@@ -854,6 +884,13 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
     res.json(output);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Erro ao processar agente de IA.';
+    recordErrorLog({
+      source: 'agent',
+      title: 'Erro no Assistente IA',
+      message,
+      target: model || apiKeyId || 'chat',
+      detail: err instanceof Error ? err.stack : undefined,
+    });
     res.status(500).json({ error: message });
   }
 });
@@ -889,6 +926,13 @@ app.post('/api/agent/approve', async (req: Request, res: Response) => {
       writeLine({ type: 'result', data: output });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Erro ao processar aprovação.';
+      recordErrorLog({
+        source: 'agent',
+        title: 'Erro ao aprovar ação',
+        message,
+        target: actionId,
+        detail: err instanceof Error ? err.stack : undefined,
+      });
       writeLine({ type: 'error', error: message });
     } finally {
       res.end();
@@ -905,93 +949,93 @@ app.post('/api/agent/approve', async (req: Request, res: Response) => {
   }
 });
 
-// Embedded Local LLM (e.g. nvidia/nemotron-3-nano-4b via headless llama-server)
-app.get('/api/local-llm/status', (_req: Request, res: Response) => {
-  res.json(getLocalLlmStatus());
+// Pure-script Error Logs (no AI required; captures MCP, CLI, API, updater, server & UI errors)
+app.get('/api/error-logs', (_req: Request, res: Response) => {
+  const groups = listErrorLogs();
+  res.json({
+    groups,
+    newCount: groups.filter((g) => g.status === 'new').length,
+    totalOccurrences: groups.reduce((sum, g) => sum + g.count, 0),
+  });
 });
 
-app.put('/api/local-llm/config', (req: Request, res: Response) => {
-  try {
-    const config = saveLocalLlmConfig((req.body || {}) as Record<string, unknown>);
-    res.json({ config, status: getLocalLlmStatus() });
-  } catch (err: unknown) {
-    res.status(400).json({
-      error: err instanceof Error ? err.message : 'Erro ao salvar configuração local.',
-    });
+app.post('/api/error-logs/report', (req: Request, res: Response) => {
+  const body = (req.body || {}) as {
+    source?: 'mcp' | 'cli' | 'agent' | 'updater' | 'server' | 'frontend';
+    title?: string;
+    message?: string;
+    detail?: string;
+    target?: string;
+    exitCode?: number;
+    statusCode?: number;
+  };
+  if (!body.message || !String(body.message).trim()) {
+    res.status(400).json({ error: 'Mensagem de erro vazia.' });
+    return;
   }
+  const allowedSources = new Set(['mcp', 'cli', 'agent', 'updater', 'server', 'frontend']);
+  const source = body.source && allowedSources.has(body.source) ? body.source : 'frontend';
+  const entry = recordErrorLog({
+    source,
+    title: body.title,
+    message: String(body.message),
+    detail: body.detail ? String(body.detail) : undefined,
+    target: body.target ? String(body.target) : undefined,
+    exitCode: typeof body.exitCode === 'number' ? body.exitCode : undefined,
+    statusCode: typeof body.statusCode === 'number' ? body.statusCode : undefined,
+  });
+  res.json({ ok: true, entry });
 });
 
-app.get('/api/local-llm/discover', (_req: Request, res: Response) => {
-  try {
-    const models = discoverLocalGgufModels();
-    res.json({ models });
-  } catch (err: unknown) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Erro ao procurar modelos .gguf no PC.',
-    });
+app.post('/api/error-logs/digest', (req: Request, res: Response) => {
+  const { ids, markAsSent } = (req.body || {}) as {
+    ids?: string[];
+    markAsSent?: boolean;
+  };
+  const digest = buildIncrementalErrorDigest({
+    ids: Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : undefined,
+    markAsSent: Boolean(markAsSent),
+  });
+  res.json(digest);
+});
+
+app.post('/api/error-logs/status', (req: Request, res: Response) => {
+  const { ids, status } = (req.body || {}) as {
+    ids?: string[];
+    status?: 'new' | 'sent' | 'resolved';
+  };
+  if (!Array.isArray(ids) || (status !== 'new' && status !== 'sent' && status !== 'resolved')) {
+    res.status(400).json({ error: 'Parâmetros inválidos.' });
+    return;
   }
+  const groups = updateErrorLogStatus(ids, status);
+  res.json({
+    ok: true,
+    groups,
+    newCount: groups.filter((g) => g.status === 'new').length,
+  });
 });
 
-app.get('/api/local-llm/discover-engine', (_req: Request, res: Response) => {
-  try {
-    const engines = discoverLocalEngines();
-    res.json({ engines });
-  } catch (err: unknown) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Erro ao procurar o motor local no PC.',
-    });
-  }
+app.delete('/api/error-logs/:id', (req: Request, res: Response) => {
+  deleteErrorLog(req.params.id);
+  const groups = listErrorLogs();
+  res.json({
+    ok: true,
+    groups,
+    newCount: groups.filter((g) => g.status === 'new').length,
+  });
 });
 
-app.post('/api/local-llm/import-engine', async (req: Request, res: Response) => {
-  try {
-    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath : '';
-    const status = await importLocalEngine(filePath);
-    if (status.phase === 'error') {
-      res.status(400).json(status);
-      return;
-    }
-    res.json(status);
-  } catch (err: unknown) {
-    res.status(400).json({
-      ...getLocalLlmStatus(),
-      error: err instanceof Error ? err.message : 'Erro ao importar motor local.',
-    });
-  }
-});
-
-app.post('/api/local-llm/install-engine', (req: Request, res: Response) => {
-  const backend = req.body?.backend === 'cpu' ? 'cpu' : req.body?.backend === 'vulkan' ? 'vulkan' : undefined;
-  void installEmbeddedEngine(backend);
-  res.json(getLocalLlmStatus());
-});
-
-app.post('/api/local-llm/start', async (req: Request, res: Response) => {
-  try {
-    const patch = req.body && typeof req.body === 'object' ? req.body : undefined;
-    const status = await startLocalLlm(patch);
-    if (status.phase === 'error') {
-      res.status(400).json(status);
-      return;
-    }
-    res.json(status);
-  } catch (err: unknown) {
-    res.status(400).json({
-      ...getLocalLlmStatus(),
-      error: err instanceof Error ? err.message : 'Erro ao iniciar motor local.',
-    });
-  }
-});
-
-app.post('/api/local-llm/stop', async (_req: Request, res: Response) => {
-  try {
-    const status = await stopLocalLlm();
-    res.json(status);
-  } catch (err: unknown) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Erro ao parar motor local.',
-    });
-  }
+app.post('/api/error-logs/clear', (req: Request, res: Response) => {
+  const mode = req.body?.mode === 'resolved' ? 'resolved' : 'all';
+  const removed = clearErrorLogs(mode);
+  const groups = listErrorLogs();
+  res.json({
+    ok: true,
+    removed,
+    groups,
+    newCount: groups.filter((g) => g.status === 'new').length,
+  });
 });
 
 // Ensure unknown /api/* routes always return JSON instead of HTML fallback
@@ -1022,11 +1066,26 @@ async function startServer(): Promise<void> {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`soph_I.A server listening on http://0.0.0.0:${port}`);
-    void maybeAutoStartLocalLlm();
   });
 }
 
+process.on('unhandledRejection', (reason: unknown) => {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  recordErrorLog({
+    source: 'server',
+    title: 'Promise rejeitada sem tratamento',
+    message,
+    detail: reason instanceof Error ? reason.stack : undefined,
+  });
+});
+
 startServer().catch((err) => {
+  recordErrorLog({
+    source: 'server',
+    title: 'Falha ao iniciar servidor',
+    message: err instanceof Error ? err.message : String(err),
+    detail: err instanceof Error ? err.stack : undefined,
+  });
   console.error('Failed to start server:', err);
   process.exit(1);
 });

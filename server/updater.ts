@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import type { UpdateStatus } from '../src/types.ts';
 import { CONFIG_DIR, appendAuditLog, ensureInitialized } from './storage.ts';
+import { recordErrorLog } from './errorLog.ts';
 
 const UPDATE_CONFIG_FILE = path.join(CONFIG_DIR, 'update-config.json');
 const UPDATES_DIR = path.join(CONFIG_DIR, 'updates');
@@ -412,6 +413,13 @@ export async function checkForUpdates(): Promise<UpdateStatus> {
     return { ...state };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Falha ao verificar atualizações no GitHub.';
+    recordErrorLog({
+      source: 'updater',
+      title: 'Erro ao verificar atualizações',
+      message: msg,
+      target: repo,
+      detail: err instanceof Error ? err.stack : undefined,
+    });
     state = {
       ...state,
       phase: 'error',
@@ -544,6 +552,13 @@ export function startUpdateDownload(): UpdateStatus {
         // ignore cleanup failure
       }
       const msg = err instanceof Error ? err.message : 'Erro ao baixar atualização do GitHub.';
+      recordErrorLog({
+        source: 'updater',
+        title: 'Erro ao baixar atualização',
+        message: msg,
+        target: state.assetName || state.repo,
+        detail: err instanceof Error ? err.stack : undefined,
+      });
       state = {
         ...state,
         phase: 'error',

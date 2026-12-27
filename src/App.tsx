@@ -7,6 +7,7 @@ import {
   Shield,
   Key,
   Trash2,
+  AlertTriangle,
   Sun,
   Moon,
   Plus,
@@ -22,10 +23,19 @@ import { CliView } from './components/CliView';
 import { SettingsView } from './components/SettingsView';
 import { ApiKeysView } from './components/ApiKeysView';
 import { TrashView } from './components/TrashView';
+import { ErrorLogsView } from './components/ErrorLogsView';
 import { DownloadsPopover } from './components/DownloadsPopover';
 import { UpdateModal } from './components/UpdateModal';
 
-type TabId = 'agent' | 'files' | 'mcp' | 'cli' | 'apikeys' | 'settings' | 'trash';
+type TabId =
+  | 'agent'
+  | 'files'
+  | 'mcp'
+  | 'cli'
+  | 'apikeys'
+  | 'settings'
+  | 'trash'
+  | 'errorlogs';
 
 const CONVERSATIONS_STORAGE_KEY = 'sophia_conversations';
 const MAX_STORED_CONVERSATIONS = 20;
@@ -40,6 +50,7 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Bot }> = [
   { id: 'apikeys', label: 'Chaves de API', icon: Key },
   { id: 'settings', label: 'Permissões', icon: Shield },
   { id: 'trash', label: 'Lixeira', icon: Trash2 },
+  { id: 'errorlogs', label: 'Logs de erros', icon: AlertTriangle },
 ];
 
 function loadStoredConversations(): ChatConversation[] {
@@ -89,6 +100,8 @@ export default function App() {
   const [filesNavKey, setFilesNavKey] = useState(0);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [chatTriggerKey, setChatTriggerKey] = useState(0);
+  const [chatPrefillText, setChatPrefillText] = useState<string | null>(null);
+  const [chatPrefillKey, setChatPrefillKey] = useState(0);
 
   const [conversations, setConversations] = useState<ChatConversation[]>(() =>
     loadStoredConversations()
@@ -254,6 +267,17 @@ export default function App() {
                       }`}
                     >
                       {status.stats.trashCount}
+                    </span>
+                  )}
+                  {item.id === 'errorlogs' && status && (status.stats.errorLogNewCount || 0) > 0 && (
+                    <span
+                      className={`tabular-nums rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        active
+                          ? 'bg-white/20 text-white'
+                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {status.stats.errorLogNewCount}
                     </span>
                   )}
                 </button>
@@ -443,6 +467,9 @@ export default function App() {
             <AgentView
               conversationId={activeConversationId}
               chatTriggerKey={chatTriggerKey}
+              prefillText={chatPrefillText}
+              prefillKey={chatPrefillKey}
+              onPrefillConsumed={() => setChatPrefillText(null)}
               providers={status.providers}
               primaryKey={status.primaryKey}
               vaultKeys={status.vaultKeys}
@@ -463,6 +490,17 @@ export default function App() {
           )}
           {activeTab === 'trash' && (
             <TrashView onWorkspaceMutated={loadStatus} />
+          )}
+          {activeTab === 'errorlogs' && (
+            <ErrorLogsView
+              onLogsMutated={loadStatus}
+              onSendDigestToChat={(digestText) => {
+                setChatPrefillText(digestText);
+                setChatPrefillKey((k) => k + 1);
+                setChatTriggerKey((k) => k + 1);
+                setActiveTab('agent');
+              }}
+            />
           )}
           {activeTab === 'mcp' && (
             <McpView onWorkspaceMutated={loadStatus} />

@@ -2,6 +2,7 @@ import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { appendAuditLog, loadPolicy } from './storage.ts';
 import { resolveTargetPath } from './policy.ts';
+import { recordErrorLog } from './errorLog.ts';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -69,6 +70,12 @@ export async function executeCliCommandSafe(
         status: 'denied',
         detail: reason,
       });
+      recordErrorLog({
+        source: 'cli',
+        title: 'Comando CLI bloqueado',
+        message: reason,
+        target: trimmed,
+      });
       throw new Error(reason);
     }
 
@@ -92,6 +99,12 @@ export async function executeCliCommandSafe(
         status: 'denied',
         detail: reason,
       });
+      recordErrorLog({
+        source: 'cli',
+        title: 'Comando CLI na blocklist',
+        message: reason,
+        target: trimmed,
+      });
       throw new Error(reason);
     }
 
@@ -107,6 +120,12 @@ export async function executeCliCommandSafe(
           target: trimmed,
           status: 'denied',
           detail: reason,
+        });
+        recordErrorLog({
+          source: 'cli',
+          title: 'Comando CLI fora da allowlist',
+          message: reason,
+          target: trimmed,
         });
         throw new Error(reason);
       }
@@ -177,6 +196,14 @@ export async function executeCliCommandSafe(
       target: trimmed,
       status: 'error',
       detail: `Finalizado com código ${exitCode} (${durationMs}ms)`,
+    });
+    recordErrorLog({
+      source: 'cli',
+      title: `CLI falhou (exit ${exitCode})`,
+      message: stderr.split('\n').find((l) => l.trim()) || `Comando encerrou com código ${exitCode}.`,
+      detail: stderr || execErr.stdout || '',
+      target: trimmed,
+      exitCode,
     });
 
     return {

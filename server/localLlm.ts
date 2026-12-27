@@ -922,7 +922,7 @@ function ensureLocalVaultEntryActive(port: number, modelAlias: string): void {
     modelName: modelAlias || 'nvidia/nemotron-3-nano-4b',
     encryptedKey: '',
     maxOutputChars: prev?.maxOutputChars || 4000,
-    maxContextMessages: prev?.maxContextMessages || 14,
+    maxContextMessages: prev?.maxContextMessages || 6,
     extraHeaders: '',
     isPrimary: true,
     updatedAt: new Date().toISOString(),
@@ -979,6 +979,10 @@ export async function startLocalLlm(
   const port = await pickFreePort(config.port);
   const gpuLayers = config.backend === 'cpu' ? 0 : config.gpuLayers;
 
+  const cpuCount = Math.max(1, os.cpus().length);
+  const optimalThreads =
+    cpuCount <= 4 ? cpuCount : Math.min(8, Math.max(4, Math.ceil(cpuCount * 0.6)));
+
   const args: string[] = [];
   if (config.useHfFallback) {
     args.push('-hf', config.hfRepo);
@@ -994,6 +998,10 @@ export async function startLocalLlm(
     config.modelAlias || 'nvidia/nemotron-3-nano-4b',
     '-c',
     String(config.ctxSize),
+    '-np',
+    '1',
+    '-t',
+    String(optimalThreads),
     '-ngl',
     String(gpuLayers),
     '--jinja'

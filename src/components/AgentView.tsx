@@ -23,6 +23,9 @@ import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
 interface AgentViewProps {
   conversationId: string;
   chatTriggerKey?: number;
+  prefillText?: string | null;
+  prefillKey?: number;
+  onPrefillConsumed?: () => void;
   providers: ProviderStatus[];
   primaryKey?: SystemStatus['primaryKey'];
   vaultKeys?: SystemStatus['vaultKeys'];
@@ -36,6 +39,9 @@ interface AgentViewProps {
 export function AgentView({
   conversationId,
   chatTriggerKey = 0,
+  prefillText = null,
+  prefillKey = 0,
+  onPrefillConsumed,
   providers,
   primaryKey,
   vaultKeys = [],
@@ -83,6 +89,7 @@ export function AgentView({
   const bottomRef = useRef<HTMLDivElement>(null);
   const prevChatTriggerRef = useRef<number>(chatTriggerKey);
   const prevConvIdRef = useRef<string>(conversationId);
+  const lastAppliedPrefillRef = useRef<number>(0);
 
   useEffect(() => {
     if (prevChatTriggerRef.current !== chatTriggerKey) {
@@ -96,6 +103,15 @@ export function AgentView({
       setViewMode(messages.length > 0 ? 'chat' : 'house');
     }
   }, [chatTriggerKey, conversationId, messages.length]);
+
+  useEffect(() => {
+    if (prefillKey > 0 && prefillKey !== lastAppliedPrefillRef.current && prefillText) {
+      lastAppliedPrefillRef.current = prefillKey;
+      setViewMode('chat');
+      setInput(prefillText);
+      onPrefillConsumed?.();
+    }
+  }, [prefillKey, prefillText, onPrefillConsumed]);
 
   useEffect(() => {
     return () => {
@@ -487,6 +503,51 @@ export function AgentView({
     });
   };
 
+  const renderViewSwitcher = (tone: 'dark' | 'auto') => (
+    <div
+      role="group"
+      aria-label="Modo de visualização do Assistente IA"
+      className={
+        tone === 'dark'
+          ? 'inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/10 p-0.5'
+          : 'inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80'
+      }
+    >
+      <button
+        type="button"
+        onClick={() => setViewMode('house')}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+          viewMode === 'house'
+            ? tone === 'dark'
+              ? 'bg-blue-600 text-white shadow-sm'
+              : 'bg-white text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400'
+            : tone === 'dark'
+              ? 'text-slate-300 hover:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+        }`}
+      >
+        <Home className="h-3.5 w-3.5" />
+        <span>Casa</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setViewMode('chat')}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+          viewMode === 'chat'
+            ? tone === 'dark'
+              ? 'bg-blue-600 text-white shadow-sm'
+              : 'bg-white text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400'
+            : tone === 'dark'
+              ? 'text-slate-300 hover:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+        }`}
+      >
+        <MessageSquare className="h-3.5 w-3.5" />
+        <span>Chat</span>
+      </button>
+    </div>
+  );
+
   if (viewMode === 'house') {
     const roomLocationLabel =
       chatRoomTarget === 'bedroom'
@@ -507,6 +568,7 @@ export function AgentView({
             chatRoomTarget={chatRoomTarget}
             sophiaMode={sophiaMode}
             sophiaStatusText={activityLabel}
+            topBarLeft={renderViewSwitcher('dark')}
           />
         </div>
 
@@ -692,29 +754,8 @@ export function AgentView({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 py-1.5 dark:border-slate-800 dark:bg-[#0F1520]">
-        <div
-          role="group"
-          aria-label="Modo de visualização do Assistente IA"
-          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80"
-        >
-          <button
-            type="button"
-            onClick={() => setViewMode('house')}
-            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap"
-          >
-            <Home className="h-3.5 w-3.5" />
-            <span>Casa</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('chat')}
-            className="inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1 text-xs font-semibold text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400 whitespace-nowrap"
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            <span>Chat</span>
-          </button>
-        </div>
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-5 dark:border-slate-800 dark:bg-[#0F1520]">
+        {renderViewSwitcher('auto')}
 
         <button
           type="button"
