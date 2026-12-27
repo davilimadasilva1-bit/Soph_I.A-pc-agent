@@ -8,6 +8,8 @@ import express, { type Request, type Response } from 'express';
 import type {
   ApiFormat,
   ApiHealthResult,
+  LocalLlmBackend,
+  LocalLlmConfig,
   McpServerConfig,
   PermissionPolicy,
   ProviderStatus,
@@ -77,7 +79,17 @@ import {
   recordErrorLog,
   updateErrorLogStatus,
 } from './server/errorLog.ts';
-import { stopLocalLlm } from './server/localLlm.ts';
+import {
+  discoverLocalEngines,
+  discoverLocalGgufModels,
+  getLocalLlmStatus,
+  importLocalEngine,
+  installEmbeddedEngine,
+  maybeAutoStartLocalLlm,
+  saveLocalLlmConfig,
+  startLocalLlm,
+  stopLocalLlm,
+} from './server/localLlm.ts';
 
 ensureInitialized();
 
@@ -810,6 +822,87 @@ app.post('/api/vault/test-all', async (_req: Request, res: Response) => {
   }
 });
 
+// Embedded Local LLM (Nemotron / llama-server) APIs
+app.get('/api/local-llm/status', (_req: Request, res: Response) => {
+  res.json(getLocalLlmStatus());
+});
+
+app.get('/api/local-llm/discover', (_req: Request, res: Response) => {
+  res.json({ models: discoverLocalGgufModels() });
+});
+
+app.get('/api/local-llm/discover-engine', (_req: Request, res: Response) => {
+  res.json({ engines: discoverLocalEngines() });
+});
+
+app.put('/api/local-llm/config', (req: Request, res: Response) => {
+  try {
+    const patch = (req.body || {}) as Partial<LocalLlmConfig>;
+    saveLocalLlmConfig(patch);
+    res.json({ ok: true, status: getLocalLlmStatus() });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao salvar configuração local.',
+    });
+  }
+});
+
+app.post('/api/local-llm/import-engine', async (req: Request, res: Response) => {
+  try {
+    const { filePath } = (req.body || {}) as { filePath?: string };
+    const status = await importLocalEngine(filePath || '');
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      phase: 'error',
+      error: err instanceof Error ? err.message : 'Falha ao importar motor local.',
+    });
+  }
+});
+
+app.post('/api/local-llm/install-engine', async (req: Request, res: Response) => {
+  try {
+    const { backend } = (req.body || {}) as { backend?: LocalLlmBackend };
+    void installEmbeddedEngine(backend).catch(() => {
+      // status error is already captured inside localLlm state
+    });
+    res.json(getLocalLlmStatus());
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      phase: 'error',
+      error: err instanceof Error ? err.message : 'Falha ao baixar motor embutido.',
+    });
+  }
+});
+
+app.post('/api/local-llm/start', async (req: Request, res: Response) => {
+  try {
+    const patch = (req.body || {}) as Partial<LocalLlmConfig>;
+    const status = await startLocalLlm(patch);
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      phase: 'error',
+      error: err instanceof Error ? err.message : 'Falha ao iniciar servidor local.',
+    });
+  }
+});
+
+app.post('/api/local-llm/stop', async (_req: Request, res: Response) => {
+  try {
+    const status = await stopLocalLlm();
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(400).json({
+      ...getLocalLlmStatus(),
+      error: err instanceof Error ? err.message : 'Falha ao parar servidor local.',
+    });
+  }
+});
+
 // MCP Registry APIs
 app.get('/api/mcp', (_req: Request, res: Response) => {
   res.json({ servers: loadMcpServers() });
@@ -1175,6 +1268,7 @@ async function startServer(): Promise<void> {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`soph_I.A server listening on http://0.0.0.0:${port}`);
+    void maybeAutoStartLocalLlm();
   });
 }
 

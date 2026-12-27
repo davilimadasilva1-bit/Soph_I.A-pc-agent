@@ -893,7 +893,9 @@ async function callProviderModel(
     body.tools = tools;
   }
   if (isLocal) {
-    body.stream = true;
+    if (!isMinimalTest) {
+      body.stream = true;
+    }
     body.temperature = 0.2;
     body.chat_template_kwargs = { enable_thinking: false };
   }
@@ -1004,7 +1006,7 @@ async function callProviderModel(
       }
       if (isLocal && err instanceof Error && /fetch failed|ECONNREFUSED|socket/i.test(err.message)) {
         throw new Error(
-          `Não foi possível conectar ao motor local em ${endpoint}. Verifique na aba "Chaves de API" se o Nemotron está iniciado (Rodando).`
+          `Não foi possível conectar ao servidor local em ${endpoint}. Abra "Chaves de API → Motor Local Embutido (Nemotron)" e clique em Iniciar (ou verifique se seu Ollama/LM Studio está rodando).`
         );
       }
       throw err;
@@ -1601,7 +1603,10 @@ export async function testVaultApiConnection(params: {
     );
   }
 
-  if (!apiKey && params.provider !== 'custom') {
+  const effectiveEndpoint = (params.endpointUrl || preset.defaultEndpoint).trim();
+  const isLocalEndpoint = isLocalLlmEndpoint(effectiveEndpoint);
+
+  if (!apiKey && params.provider !== 'custom' && !isLocalEndpoint) {
     throw new Error('Informe a API Key / Token antes de testar.');
   }
 
@@ -1609,7 +1614,7 @@ export async function testVaultApiConnection(params: {
     apiFormat: params.apiFormat || preset.apiFormat,
     provider: params.provider,
     providerLabel: params.providerLabel || preset.name,
-    endpointUrl: (params.endpointUrl || preset.defaultEndpoint).trim(),
+    endpointUrl: effectiveEndpoint,
     modelName: (params.modelName || preset.defaultModel).trim(),
     apiKey,
     maxOutputChars: 1200,

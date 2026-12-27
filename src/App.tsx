@@ -549,7 +549,10 @@ export default function App() {
             />
           )}
           {activeTab === 'apikeys' && (
-            <ApiKeysView onWorkspaceMutated={loadStatus} />
+            <ApiKeysView
+              onWorkspaceMutated={loadStatus}
+              onLocalActivated={testAllApis}
+            />
           )}
           {activeTab === 'settings' && (
             <SettingsView onPolicyUpdated={loadStatus} />

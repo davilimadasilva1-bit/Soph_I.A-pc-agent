@@ -23,9 +23,11 @@ import {
   type ApiKeyEntry,
   type VaultProviderId,
 } from '../types';
+import { LocalModelCard } from './LocalModelCard';
 
 interface ApiKeysViewProps {
   onWorkspaceMutated: () => void;
+  onLocalActivated?: () => void;
 }
 
 interface FormState {
@@ -74,7 +76,7 @@ function getFormatBadgeLabel(apiFormat: ApiFormat): string {
   return 'OpenAI Compatível';
 }
 
-export function ApiKeysView({ onWorkspaceMutated }: ApiKeysViewProps) {
+export function ApiKeysView({ onWorkspaceMutated, onLocalActivated }: ApiKeysViewProps) {
   const [entries, setEntries] = useState<ApiKeyEntry[]>([]);
   const [masterPasscode, setMasterPasscode] = useState('');
   const [showRowValues, setShowRowValues] = useState<Record<string, boolean>>({});
@@ -388,6 +390,15 @@ export function ApiKeysView({ onWorkspaceMutated }: ApiKeysViewProps) {
           </div>
         </div>
 
+        {/* Embedded Local LLM Panel (Nemotron / llama-server) */}
+        <LocalModelCard
+          onActivated={async () => {
+            await fetchVault(masterPasscode);
+            onWorkspaceMutated();
+            onLocalActivated?.();
+          }}
+        />
+
         {message && (
           <div
             className={`rounded-xl border px-4 py-3 text-xs ${
@@ -555,12 +566,22 @@ export function ApiKeysView({ onWorkspaceMutated }: ApiKeysViewProps) {
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  API Key / Token {form.provider === 'custom' && '(opcional para Ollama local)'}
+                  API Key / Token{' '}
+                  {(form.provider === 'custom' ||
+                    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(
+                      form.endpointUrl.trim()
+                    )) &&
+                    '(opcional para servidor local)'}
                 </label>
                 <div className="relative flex items-center">
                   <input
                     type={showFormKey ? 'text' : 'password'}
-                    required={form.provider !== 'custom'}
+                    required={
+                      form.provider !== 'custom' &&
+                      !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(
+                        form.endpointUrl.trim()
+                      )
+                    }
                     value={form.apiKey}
                     onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
                     placeholder="Cole a API Key / Token aqui"
