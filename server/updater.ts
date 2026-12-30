@@ -32,9 +32,15 @@ interface GitHubReleasePayload {
 }
 
 function readCurrentAppVersion(): string {
+  const envVer = (process.env.SOPH_APP_VERSION || '').trim().replace(/^v/i, '');
+  if (envVer) {
+    return envVer;
+  }
+
   const candidates = [
     path.resolve(process.cwd(), 'package.json'),
     path.resolve(path.dirname(process.execPath), 'resources', 'app', 'package.json'),
+    path.resolve(path.dirname(process.execPath), 'resources', 'app.asar', 'package.json'),
     path.resolve(path.dirname(process.argv[1] || ''), '..', 'package.json'),
   ];
   for (const file of candidates) {

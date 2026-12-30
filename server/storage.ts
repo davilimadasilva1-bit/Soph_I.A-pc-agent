@@ -315,16 +315,40 @@ export function createDefaultMcpServers(): McpServerConfig[] {
 }
 
 function readJson<T>(filePath: string, fallback: T): T {
-  try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (!raw.trim()) {
+        throw new Error('empty file');
+      }
+      return JSON.parse(raw) as T;
+    } catch {
+      // brief synchronous spin-wait for concurrent write on Windows
+      const until = Date.now() + 25;
+      while (Date.now() < until) {
+        // wait
+      }
+    }
   }
+  return fallback;
 }
 
 function writeJson(filePath: string, value: unknown): void {
-  fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf-8');
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const serialized = JSON.stringify(value, null, 2);
+  try {
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 export function loadPolicy(): PermissionPolicy {

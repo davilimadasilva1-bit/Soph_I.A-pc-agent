@@ -17,7 +17,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import type { ApiHealthResult, ChatMessage, ProviderStatus, SystemStatus } from '../types';
-import { InteractiveHouseView } from './InteractiveHouseView';
+import { House3DScene } from './House3DScene';
 import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
 
 interface AgentViewProps {
@@ -565,7 +565,7 @@ export function AgentView({
     return (
       <div className="flex h-full min-h-0 flex-col bg-[#11151d]">
         <div className="min-h-0 flex-1">
-          <InteractiveHouseView
+          <House3DScene
             onOpenChat={() => setViewMode('chat')}
             onNotebookClick={(room) => {
               setChatRoomTarget(room);
@@ -578,6 +578,7 @@ export function AgentView({
             apiHealthResults={apiHealthResults}
             apiHealthTesting={apiHealthTesting}
             onRetestApis={onRetestApis}
+            primaryKey={primaryKey}
           />
         </div>
 
@@ -1109,7 +1110,7 @@ export function AgentView({
 
         {showOfficeLive && (
           <div className="hidden lg:flex w-[380px] xl:w-[440px] shrink-0 flex-col border-l border-slate-200 dark:border-slate-800">
-            <InteractiveHouseView
+            <House3DScene
               compact
               sophiaMode={sophiaMode}
               sophiaStatusText={activityLabel}
@@ -1117,6 +1118,7 @@ export function AgentView({
               onExpand={() => setViewMode('house')}
               apiHealthResults={apiHealthResults}
               apiHealthTesting={apiHealthTesting}
+              primaryKey={primaryKey}
             />
           </div>
         )}

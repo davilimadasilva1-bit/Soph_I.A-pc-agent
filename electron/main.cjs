@@ -22,6 +22,30 @@ let tray = null;
 let serverProcess = null;
 let serverPort = 34890;
 
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    toggleOrFocusWindow();
+  });
+}
+
+function stopBackendServer() {
+  if (!serverProcess) return;
+  const proc = serverProcess;
+  serverProcess = null;
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    try {
+      proc.kill();
+    } catch {
+      // ignore already exited process
+    }
+  }
+}
+
 function findFreePort(startPort) {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -110,6 +134,7 @@ async function startBackendServer() {
     ELECTRON_RUN_AS_NODE: '1',
     NODE_ENV: isPackaged || hasBundled ? 'production' : 'development',
     PORT: String(serverPort),
+    SOPH_APP_VERSION: app.getVersion(),
     KERNO_DIST_DIR: path.join(appRoot, 'dist'),
     KERNO_CONFIG_DIR: isPackaged ? path.join(userDataDir, '.kerno-config') : path.join(appRoot, '.kerno-config'),
     KERNO_WORKSPACE_ROOT:
@@ -286,16 +311,14 @@ ipcMain.handle('sophia:open-external', async (_event, url) => {
 
 ipcMain.handle('sophia:quit-for-update', async () => {
   setTimeout(() => {
-    if (serverProcess) {
-      serverProcess.kill();
-      serverProcess = null;
-    }
+    stopBackendServer();
     app.quit();
   }, 400);
   return true;
 });
 
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   try {
     session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
       const isLocal = !requestingOrigin || requestingOrigin.startsWith('http://127.0.0.1');
@@ -329,7 +352,12 @@ app.whenReady().then(async () => {
   }
 });
 
+app.on('before-quit', () => {
+  stopBackendServer();
+});
+
 app.on('will-quit', () => {
+  stopBackendServer();
   try {
     globalShortcut.unregisterAll();
   } catch {
@@ -342,10 +370,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (serverProcess) {
-    serverProcess.kill();
-    serverProcess = null;
-  }
+  stopBackendServer();
   if (process.platform !== 'darwin') {
     app.quit();
   }

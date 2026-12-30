@@ -153,29 +153,81 @@ const DEFAULT_SAMPLE_VAULT: ApiKeyEntry[] = [
   },
 ];
 
-export function loadVault(masterPasscode?: string): ApiKeyEntry[] {
-  try {
-    if (!fs.existsSync(VAULT_FILE)) {
-      saveVault(DEFAULT_SAMPLE_VAULT, masterPasscode);
-      return DEFAULT_SAMPLE_VAULT.map((item) => ({
-        ...item,
-        encryptedKey: decryptApiKey(item.encryptedKey, masterPasscode),
-      }));
+const VAULT_BACKUP_FILE = `${VAULT_FILE}.bak`;
+let lastValidRawVault: Array<Partial<ApiKeyEntry> & { provider?: string }> | null = null;
+
+function readRawVaultFile(
+  filePath: string
+): Array<Partial<ApiKeyEntry> & { provider?: string }> | null {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (!raw.trim()) {
+        throw new Error('empty vault file');
+      }
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed as Array<Partial<ApiKeyEntry> & { provider?: string }>;
+      }
+      return null;
+    } catch {
+      const until = Date.now() + 30;
+      while (Date.now() < until) {
+        // wait briefly for concurrent write/lock release
+      }
     }
-    const raw = fs.readFileSync(VAULT_FILE, 'utf-8');
-    const list = JSON.parse(raw) as Array<Partial<ApiKeyEntry> & { provider?: string }>;
-    return list.map((item) => {
-      const normalized = normalizeEntry(item);
-      return {
-        ...normalized,
-        encryptedKey: normalized.encryptedKey
-          ? decryptApiKey(normalized.encryptedKey, masterPasscode)
-          : '',
-      };
-    });
-  } catch {
-    return DEFAULT_SAMPLE_VAULT;
   }
+  return null;
+}
+
+function decryptVaultList(
+  list: Array<Partial<ApiKeyEntry> & { provider?: string }>,
+  masterPasscode?: string
+): ApiKeyEntry[] {
+  return list.map((item) => {
+    const normalized = normalizeEntry(item);
+    return {
+      ...normalized,
+      encryptedKey: normalized.encryptedKey
+        ? decryptApiKey(normalized.encryptedKey, masterPasscode)
+        : '',
+    };
+  });
+}
+
+export function loadVault(masterPasscode?: string): ApiKeyEntry[] {
+  const hasMainFile = fs.existsSync(VAULT_FILE);
+  const hasBackupFile = fs.existsSync(VAULT_BACKUP_FILE);
+
+  // Only seed sample vault on true first run when neither main nor backup exists
+  if (!hasMainFile && !hasBackupFile) {
+    if (lastValidRawVault) {
+      return decryptVaultList(lastValidRawVault, masterPasscode);
+    }
+    saveVault(DEFAULT_SAMPLE_VAULT, masterPasscode);
+    return decryptVaultList(DEFAULT_SAMPLE_VAULT, masterPasscode);
+  }
+
+  const mainList = readRawVaultFile(VAULT_FILE);
+  if (mainList) {
+    lastValidRawVault = mainList;
+    return decryptVaultList(mainList, masterPasscode);
+  }
+
+  // Fallback to last known good backup if main file is temporarily unreadable/corrupt
+  const backupList = readRawVaultFile(VAULT_BACKUP_FILE);
+  if (backupList) {
+    lastValidRawVault = backupList;
+    return decryptVaultList(backupList, masterPasscode);
+  }
+
+  // Never replace user's real vault with DEFAULT_SAMPLE_VAULT on transient disk error
+  if (lastValidRawVault) {
+    return decryptVaultList(lastValidRawVault, masterPasscode);
+  }
+
+  return decryptVaultList(DEFAULT_SAMPLE_VAULT, masterPasscode);
 }
 
 export function saveVault(entries: ApiKeyEntry[], masterPasscode?: string): ApiKeyEntry[] {
@@ -185,7 +237,34 @@ export function saveVault(entries: ApiKeyEntry[], masterPasscode?: string): ApiK
     ...item,
     encryptedKey: item.encryptedKey ? encryptApiKey(item.encryptedKey, masterPasscode) : '',
   }));
-  fs.writeFileSync(VAULT_FILE, JSON.stringify(secured, null, 2), 'utf-8');
+
+  const serialized = JSON.stringify(secured, null, 2);
+  const tmpPath = `${VAULT_FILE}.tmp.${process.pid}.${Date.now()}`;
+
+  try {
+    // Keep backup of last valid main vault before replacing
+    if (fs.existsSync(VAULT_FILE)) {
+      const existing = readRawVaultFile(VAULT_FILE);
+      if (existing) {
+        try {
+          fs.copyFileSync(VAULT_FILE, VAULT_BACKUP_FILE);
+        } catch {
+          // ignore non-fatal backup copy issue
+        }
+      }
+    }
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+    fs.renameSync(tmpPath, VAULT_FILE);
+    lastValidRawVault = secured;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
   return normalizedList;
 }
 

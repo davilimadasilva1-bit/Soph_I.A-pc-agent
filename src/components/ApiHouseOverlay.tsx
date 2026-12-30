@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ApiHealthResult } from '../types';
 import { IsoBox, IsoQuad, iso, pts } from './IsometricPrimitives';
 import { SophiaSprite } from './SophiaSprite';
@@ -516,9 +516,33 @@ interface ApiAgentState {
   walkingPhase: number;
 }
 
+interface OfficeApiWaypoint {
+  x: number;
+  y: number;
+  pose: SophiaPose;
+  facing: 'left' | 'right';
+  durationMs: number;
+}
+
+const OFFICE_API_WAYPOINTS: OfficeApiWaypoint[] = [
+  { x: 16.64, y: 2.66, pose: 'sitting', facing: 'left', durationMs: 5800 },
+  { x: 18.44, y: 2.66, pose: 'sitting', facing: 'left', durationMs: 6200 },
+  { x: 16.64, y: 4.26, pose: 'sitting', facing: 'left', durationMs: 5400 },
+  { x: 18.44, y: 4.26, pose: 'sitting', facing: 'left', durationMs: 6000 },
+  { x: 20.6, y: 6.4, pose: 'standing', facing: 'left', durationMs: 5000 },
+  { x: 22.1, y: 6.8, pose: 'interacting', facing: 'left', durationMs: 5200 },
+  { x: 21.8, y: 2.2, pose: 'interacting', facing: 'left', durationMs: 4800 },
+  { x: 20.2, y: 5.1, pose: 'standing', facing: 'right', durationMs: 4600 },
+];
+
+// Persist positions across viewMode switches ('house' <-> 'chat') so characters never disappear or reset
+const persistedHouseAgents = new Map<string, ApiAgentState>();
+const persistedOfficeAgents = new Map<string, ApiAgentState>();
+
 interface ApiLiveCharactersProps {
   onlineApis: ApiHealthResult[];
   enabled: boolean;
+  mode?: 'house' | 'office';
   selectedId: string | null;
   onHover: (api: ApiHealthResult | null) => void;
   onSelect: (api: ApiHealthResult) => void;
@@ -527,34 +551,37 @@ interface ApiLiveCharactersProps {
 export function ApiLiveCharacters({
   onlineApis,
   enabled,
+  mode = 'house',
   selectedId,
   onHover,
   onSelect,
 }: ApiLiveCharactersProps) {
-  const agentsRef = useRef<Map<string, ApiAgentState>>(new Map());
+  const agentsMap = mode === 'office' ? persistedOfficeAgents : persistedHouseAgents;
+  const waypoints = mode === 'office' ? OFFICE_API_WAYPOINTS : HOUSE_WAYPOINTS;
   const [, setTick] = useState(0);
 
   const onlineIdsKey = useMemo(() => onlineApis.map((a) => a.id).join('|'), [onlineApis]);
 
   useEffect(() => {
-    const map = agentsRef.current;
     const activeIds = new Set(onlineApis.map((a) => a.id));
 
-    for (const id of Array.from(map.keys())) {
+    for (const id of Array.from(agentsMap.keys())) {
       if (!activeIds.has(id)) {
-        map.delete(id);
+        agentsMap.delete(id);
       }
     }
 
     const now = performance.now();
     onlineApis.forEach((api, idx) => {
-      if (map.has(api.id)) return;
-      const wpIndex = (idx * 5 + 3) % HOUSE_WAYPOINTS.length;
-      const wp = HOUSE_WAYPOINTS[wpIndex];
-      // Small offset so two agents never sit on the exact same pixel
-      const jitterX = ((idx % 3) - 1) * 0.22;
-      const jitterY = (Math.floor(idx / 3) % 2) * 0.18;
-      map.set(api.id, {
+      if (agentsMap.has(api.id)) return;
+      const wpIndex =
+        mode === 'office'
+          ? (idx + 1) % waypoints.length
+          : (idx * 5 + 3) % waypoints.length;
+      const wp = waypoints[wpIndex];
+      const jitterX = ((idx % 3) - 1) * (mode === 'office' ? 0.14 : 0.22);
+      const jitterY = (Math.floor(idx / 3) % 2) * (mode === 'office' ? 0.14 : 0.18);
+      agentsMap.set(api.id, {
         id: api.id,
         x: wp.x + jitterX,
         y: wp.y + jitterY,
@@ -574,7 +601,8 @@ export function ApiLiveCharacters({
         walkingPhase: (idx * 0.27) % 1,
       });
     });
-  }, [onlineIdsKey, onlineApis]);
+    setTick((t) => (t + 1) % 1_000_000);
+  }, [onlineIdsKey, onlineApis, mode, agentsMap, waypoints]);
 
   useEffect(() => {
     if (onlineApis.length === 0 || !enabled) return;
@@ -583,8 +611,7 @@ export function ApiLiveCharacters({
     let lastRenderMs = 0;
 
     const step = (now: number) => {
-      const map = agentsRef.current;
-      map.forEach((agent) => {
+      agentsMap.forEach((agent) => {
         if (agent.phase === 'waiting') {
           if (agent.pose === 'interacting') {
             agent.walkingPhase = (now / 950) % 1;
@@ -592,18 +619,18 @@ export function ApiLiveCharacters({
             agent.walkingPhase = 0;
           }
           if (now >= agent.waitUntilMs) {
-            let nextIdx = Math.floor(Math.random() * HOUSE_WAYPOINTS.length);
+            let nextIdx = Math.floor(Math.random() * waypoints.length);
             if (nextIdx === agent.wpIndex) {
-              nextIdx = (nextIdx + 1) % HOUSE_WAYPOINTS.length;
+              nextIdx = (nextIdx + 1) % waypoints.length;
             }
-            const nextWp = HOUSE_WAYPOINTS[nextIdx];
+            const nextWp = waypoints[nextIdx];
             const dist = Math.hypot(nextWp.x - agent.x, nextWp.y - agent.y);
             agent.startX = agent.x;
             agent.startY = agent.y;
             agent.targetX = nextWp.x;
             agent.targetY = nextWp.y;
             agent.walkStartMs = now;
-            agent.walkDurationMs = Math.min(3400, Math.max(1500, dist * 240));
+            agent.walkDurationMs = Math.min(3400, Math.max(1400, dist * 260));
             agent.phase = 'walking';
             agent.pose = 'walking';
             agent.targetPose = nextWp.pose === 'sleeping' ? 'standing' : nextWp.pose;
@@ -620,7 +647,7 @@ export function ApiLiveCharacters({
           agent.walkingPhase = ((now - agent.walkStartMs) / 520) % 1;
 
           if (rawT >= 1) {
-            const wp = HOUSE_WAYPOINTS[agent.wpIndex];
+            const wp = waypoints[agent.wpIndex] || waypoints[0];
             agent.phase = 'waiting';
             agent.pose = agent.targetPose;
             agent.facing = agent.targetFacing;
@@ -641,13 +668,13 @@ export function ApiLiveCharacters({
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [onlineApis.length, enabled, onlineIdsKey]);
+  }, [onlineApis.length, enabled, onlineIdsKey, mode, agentsMap, waypoints]);
 
   const sortedApis = onlineApis
     .map((api, idx) => ({
       api,
       idx,
-      state: agentsRef.current.get(api.id),
+      state: agentsMap.get(api.id),
     }))
     .filter((item): item is { api: ApiHealthResult; idx: number; state: ApiAgentState } =>
       Boolean(item.state)
@@ -678,7 +705,7 @@ export function ApiLiveCharacters({
             hairColor={palette.hair}
             hairDarkColor={palette.hairDark}
             accentColor={palette.accent}
-            scale={0.86}
+            scale={mode === 'office' ? 0.78 : 0.86}
             interactive
             selected={selectedId === api.id}
             onMouseEnter={() => onHover(api)}

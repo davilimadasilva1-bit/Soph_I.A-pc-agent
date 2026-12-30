@@ -10,7 +10,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import type { ApiHealthResult } from '../types';
+import type { ApiHealthResult, SystemStatus } from '../types';
 import {
   HOUSE_OBJECT_MAP,
   INITIAL_HOUSE_STATE,
@@ -104,6 +104,7 @@ interface InteractiveHouseViewProps {
   apiHealthResults?: ApiHealthResult[];
   apiHealthTesting?: boolean;
   onRetestApis?: () => void;
+  primaryKey?: SystemStatus['primaryKey'];
 }
 
 function loadHouseState(): HouseState {
@@ -129,6 +130,7 @@ export function InteractiveHouseView({
   apiHealthResults = [],
   apiHealthTesting = false,
   onRetestApis,
+  primaryKey = null,
 }: InteractiveHouseViewProps) {
   const [house, setHouse] = useState<HouseState>(() => loadHouseState());
   const [activeRoom, setActiveRoom] = useState<RoomId>(() =>
@@ -638,8 +640,28 @@ export function InteractiveHouseView({
   const gameTvScreenColors = ['#181c26', '#2563eb', '#10b981', '#ec4899'];
   const livingTvScreenColors = ['#181c26', '#1e3a8a', '#7c3aed', '#0284c7'];
 
-  const onlineApis = apiHealthResults.filter((r) => r.status === 'online');
+  const primaryHealth = primaryKey
+    ? apiHealthResults.find((r) => r.id === primaryKey.id)
+    : undefined;
+  const primaryIsOffline = Boolean(primaryKey && primaryHealth?.status === 'error');
+  const primaryNameRaw = primaryKey?.keyName?.trim() || '';
+  const primaryDisplayName = primaryNameRaw
+    ? primaryNameRaw.length > 20
+      ? `${primaryNameRaw.slice(0, 19)}…`
+      : primaryNameRaw
+    : 'soph_I.A';
+  const primaryDisplayLabel =
+    primaryKey && !primaryHealth && apiHealthTesting
+      ? 'testando…'
+      : sophiaLabel;
+
+  // All working APIs except the primary one (which IS the main character)
+  const secondaryOnlineApis = apiHealthResults.filter(
+    (r) => r.status === 'online' && r.id !== primaryKey?.id
+  );
+  // Every failed API — INCLUDING primary if offline — goes to the cemetery (empty plot) as a cross
   const failedApis = apiHealthResults.filter((r) => r.status === 'error');
+  const onlineCount = apiHealthResults.filter((r) => r.status === 'online').length;
   const crossCoords = computePlotCrossCoords(failedApis.length);
   const crossItems = failedApis
     .map((api, idx) => ({ api, pos: crossCoords[idx] }))
@@ -655,7 +677,11 @@ export function InteractiveHouseView({
           <div className="min-w-0 truncate text-xs">
             <span className="font-semibold text-white">Escritório ao vivo</span>
             <span className="mx-1.5 text-slate-500">·</span>
-            <span className="text-sky-300">{sophiaLabel}</span>
+            <span className={primaryIsOffline ? 'text-red-300' : 'text-sky-300'}>
+              {primaryIsOffline
+                ? `${primaryDisplayName} (offline)`
+                : `${primaryDisplayName} · ${primaryDisplayLabel}`}
+            </span>
           </div>
           {onExpand && (
             <button
@@ -689,7 +715,7 @@ export function InteractiveHouseView({
                   {apiHealthTesting
                     ? 'Testando…'
                     : apiHealthResults.length > 0
-                      ? `${onlineApis.length} on · ${failedApis.length} off`
+                      ? `${onlineCount} on · ${failedApis.length} off`
                       : 'Testar APIs'}
                 </span>
               </button>
@@ -2166,10 +2192,11 @@ export function InteractiveHouseView({
             </g>
           )}
 
-          {/* Living characters for every active/online API key */}
-          {!compact && onlineApis.length > 0 && (
+          {/* Living characters for all other active/online API keys (stay visible in Casa AND Chat office view) */}
+          {secondaryOnlineApis.length > 0 && (
             <ApiLiveCharacters
-              onlineApis={onlineApis}
+              mode={compact ? 'office' : 'house'}
+              onlineApis={secondaryOnlineApis}
               enabled={routineEnabled}
               selectedId={selectedApi?.id || null}
               onHover={setHoveredApi}
@@ -2179,18 +2206,37 @@ export function InteractiveHouseView({
             />
           )}
 
-          {/* Living soph_I.A Character Sprite */}
-          <SophiaSprite
-            x={sophiaPos.x}
-            y={sophiaPos.y}
-            pose={sophiaPose}
-            facing={sophiaFacing}
-            label={sophiaLabel}
-            walkingPhase={walkingPhase}
-            teleportFlash={teleportFlash}
-            isWorking={sophiaMode === 'working'}
-            isChatting={sophiaMode === 'chatting'}
-          />
+          {/* Main Character Sprite — bound to the selected "API ativa"; sent to cemetery when offline */}
+          {!primaryIsOffline && (
+            <SophiaSprite
+              x={sophiaPos.x}
+              y={sophiaPos.y}
+              pose={sophiaPose}
+              facing={sophiaFacing}
+              namePrefix={primaryDisplayName}
+              label={primaryDisplayLabel}
+              walkingPhase={walkingPhase}
+              teleportFlash={teleportFlash}
+              isWorking={sophiaMode === 'working'}
+              isChatting={sophiaMode === 'chatting'}
+              interactive={Boolean(primaryHealth)}
+              selected={Boolean(primaryHealth && selectedApi?.id === primaryHealth.id)}
+              onMouseEnter={
+                primaryHealth ? () => setHoveredApi(primaryHealth) : undefined
+              }
+              onMouseLeave={primaryHealth ? () => setHoveredApi(null) : undefined}
+              onClick={
+                primaryHealth
+                  ? (e) => {
+                      e.stopPropagation();
+                      setSelectedApi((prev) =>
+                        prev?.id === primaryHealth.id ? null : primaryHealth
+                      );
+                    }
+                  : undefined
+              }
+            />
+          )}
         </svg>
 
         {/* Quiet floating hover label at top-left (only when hovering an object) */}
@@ -2203,8 +2249,8 @@ export function InteractiveHouseView({
         )}
 
         {/* API status hover/selected detail card */}
-        {activeApiCard && !compact && (
-          <div className="absolute left-4 top-3 max-w-sm rounded-lg border border-white/15 bg-slate-950/92 p-3 text-xs text-slate-100 shadow-xl backdrop-blur-sm">
+        {activeApiCard && (
+          <div className="absolute left-3 top-3 max-w-[300px] sm:max-w-sm rounded-lg border border-white/15 bg-slate-950/92 p-3 text-xs text-slate-100 shadow-xl backdrop-blur-sm">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
