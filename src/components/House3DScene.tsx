@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   RotateCcw,
@@ -23,9 +21,20 @@ import {
 import type { ApiHealthResult, SystemStatus } from '../types';
 import { getApiPalette } from './ApiHouseOverlay';
 import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
+import {
+  createProceduralHouse,
+  createProceduralTree,
+  type HouseLayoutData,
+} from './proceduralHouse';
+import {
+  instantiateGlbCharacter,
+  loadCharacterGltf,
+  pickCharacterModelUrl,
+  poseGlbCharacter,
+  type GlbCharacterInstance,
+} from './characterGlb';
 
 const ROUTINE_KEY = 'sophia_routine_enabled_v1';
-const CABIN_URL = '/models/stone_cabin.glb';
 
 type CameraPresetId = 'overview' | 'cabin' | 'cemetery' | 'top';
 
@@ -36,56 +45,70 @@ interface CameraPreset {
   target: [number, number, number];
 }
 
-const CABIN_POS = { x: -8.0, z: -2.0 };
-const CEMETERY_POS = { x: 19.5, z: 2.5 };
+const HOUSE_POS = { x: -7.5, z: -2.0 };
+const CEMETERY_POS = { x: 18.0, z: 2.0 };
 const CEMETERY_SIZE = { w: 12.0, d: 8.6 };
 
 const CAMERA_PRESETS: Record<CameraPresetId, CameraPreset> = {
   overview: {
     id: 'overview',
     label: 'Geral',
-    pos: [24, 24, 46],
-    target: [2.0, 2.8, 0.5],
+    pos: [22, 22, 42],
+    target: [0, 2.8, 0.5],
   },
   cabin: {
     id: 'cabin',
-    label: 'Cabana',
-    pos: [8.0, 12.0, 26.5],
-    target: [CABIN_POS.x, 3.2, CABIN_POS.z],
+    label: 'Casa',
+    pos: [-2.0, 11.5, 26.5],
+    target: [HOUSE_POS.x, 2.8, HOUSE_POS.z + 1.0],
   },
   cemetery: {
     id: 'cemetery',
     label: 'Cemitério',
-    pos: [24.0, 9.5, 17.5],
+    pos: [22.0, 9.5, 16.5],
     target: [CEMETERY_POS.x, 1.0, CEMETERY_POS.z],
   },
   top: {
     id: 'top',
     label: 'Topo',
-    pos: [1.5, 62, 14],
-    target: [1.5, 0, 0.5],
+    pos: [0.5, 58, 12],
+    target: [0.5, 0, 0.5],
   },
 };
 
 const COMPACT_CAMERA: CameraPreset = {
   id: 'cabin',
-  label: 'Cabana',
-  pos: [12, 15, 34],
-  target: [-2.0, 2.8, 1.5],
+  label: 'Casa',
+  pos: [14, 15, 34],
+  target: [-2.0, 2.5, 1.0],
 };
 
 const FP_EYE_HEIGHT = 1.72;
-const FP_PLAYER_RADIUS = 0.32;
-const FP_MAX_STEP_UP = 1.5;
-const FP_WALK_SPEED = 5.2;
-const FP_SPRINT_SPEED = 9.0;
+const FP_PLAYER_RADIUS = 0.34;
+const FP_WALK_SPEED = 5.4;
+const FP_SPRINT_SPEED = 9.2;
 const FP_ACCEL = 26;
 const FP_FRICTION = 15;
 const FP_GRAVITY = 20.0;
 const FP_JUMP_VEL = 6.2;
 const FP_TURN_SPEED = 1.75;
 const FP_BOUNDS = 92;
-const FP_START = { x: -3.0, z: 16.5 };
+// Aligned straight with the front stepping stones, broad front stairs & 3.8m open doorway
+const FP_START = { x: HOUSE_POS.x, z: 16.8 };
+
+const PERIMETER_TREES: Array<{ x: number; z: number; scale: number }> = [
+  { x: -31, z: -22, scale: 1.25 },
+  { x: -34, z: -4, scale: 1.1 },
+  { x: -30, z: 16, scale: 1.2 },
+  { x: -21, z: -28, scale: 1.05 },
+  { x: -2, z: -29, scale: 1.3 },
+  { x: 16, z: -24, scale: 1.15 },
+  { x: 31, z: -14, scale: 1.25 },
+  { x: 34, z: 6, scale: 1.1 },
+  { x: 29, z: 21, scale: 1.2 },
+  { x: 8, z: 27, scale: 1.15 },
+  { x: -19, z: 27, scale: 1.25 },
+];
 
 interface Waypoint3D {
   x: number;
@@ -95,40 +118,62 @@ interface Waypoint3D {
   faceZ?: number;
 }
 
-// Clear outdoor loop around the spacious 35m stone cabin, porch, and cemetery
+// Strictly ordered counter-clockwise outdoor perimeter loop safely clear of the house & cemetery.
+// House solid bounds: X in [-20.9, 5.9], Z in [-16.0, 11.6]. Cemetery fence: X in [12.0, 24.0], Z in [-2.3, 6.3].
 const SCENE_WAYPOINTS: Waypoint3D[] = [
-  { x: -2.0, z: 13.8, waitMs: 4200, faceX: -8.0, faceZ: 0 },
-  { x: 6.5, z: 12.2, waitMs: 3800, faceX: 0, faceZ: 2.0 },
-  { x: 11.8, z: 4.0, waitMs: 4400, faceX: 19.5, faceZ: 2.5 },
-  { x: 11.4, z: -6.5, waitMs: 3900, faceX: -6.0, faceZ: -2.0 },
-  { x: 3.5, z: -15.8, waitMs: 4600, faceX: -8.0, faceZ: -2.0 },
-  { x: -13.5, z: -15.5, waitMs: 4200, faceX: -8.0, faceZ: -2.0 },
-  { x: -27.5, z: -3.0, waitMs: 4800, faceX: -8.0, faceZ: -2.0 },
-  { x: -22.5, z: 13.5, waitMs: 4100, faceX: -8.0, faceZ: 2.0 },
-  { x: -11.0, z: 15.8, waitMs: 5000, faceX: -8.0, faceZ: 1.0 },
-  { x: 4.2, z: 16.5, waitMs: 4200, faceX: 10.0, faceZ: 9.0 },
-  { x: 14.0, z: 12.5, waitMs: 4500, faceX: 19.5, faceZ: 2.5 },
-  { x: -5.2, z: 12.4, waitMs: 4600, faceX: -8.0, faceZ: -2.0 },
+  { x: -7.5, z: 16.0, waitMs: 4200, faceX: HOUSE_POS.x, faceZ: 4.0 }, // 0: Front center facing house
+  { x: 0.5, z: 15.6, waitMs: 3800, faceX: 0.5, faceZ: 22.0 }, // 1: Front right lawn
+  { x: 8.8, z: 13.8, waitMs: 3400, faceX: CEMETERY_POS.x, faceZ: CEMETERY_POS.z }, // 2: Front-east corner
+  { x: 8.8, z: 4.0, waitMs: 4400, faceX: CEMETERY_POS.x, faceZ: CEMETERY_POS.z }, // 3: East corridor (by cemetery)
+  { x: 8.8, z: -6.5, waitMs: 3600, faceX: HOUSE_POS.x, faceZ: -4.0 }, // 4: East-north corridor
+  { x: 8.8, z: -15.2, waitMs: 3500, faceX: HOUSE_POS.x, faceZ: -8.0 }, // 5: Back-east corner
+  { x: 0.5, z: -18.4, waitMs: 4200, faceX: HOUSE_POS.x, faceZ: -10.0 }, // 6: Back right lawn
+  { x: -12.5, z: -18.4, waitMs: 4400, faceX: HOUSE_POS.x, faceZ: -10.0 }, // 7: Back left lawn
+  { x: -23.8, z: -15.2, waitMs: 3700, faceX: HOUSE_POS.x, faceZ: -6.0 }, // 8: Back-west corner
+  { x: -24.0, z: -3.0, waitMs: 4600, faceX: HOUSE_POS.x, faceZ: -2.0 }, // 9: West lawn
+  { x: -23.8, z: 10.6, waitMs: 3900, faceX: HOUSE_POS.x, faceZ: 4.0 }, // 10: Front-west corner
+  { x: -16.2, z: 15.6, waitMs: 4200, faceX: HOUSE_POS.x, faceZ: 5.0 }, // 11: Front left lawn
 ];
 
-const CHAT_SPOT: Waypoint3D = { x: -3.8, z: 13.6, waitMs: 5000, faceX: -3.8, faceZ: 20 };
-const WORK_SPOT: Waypoint3D = { x: -0.5, z: 12.5, waitMs: 5000, faceX: -6.0, faceZ: 0 };
+const CHAT_SPOT: Waypoint3D = { x: -3.5, z: 15.8, waitMs: 5000, faceX: -3.5, faceZ: 22 };
+const WORK_SPOT: Waypoint3D = { x: 2.2, z: 15.2, waitMs: 5000, faceX: HOUSE_POS.x, faceZ: 4.0 };
+
+const AGENT_WALK_SPEED = 1.72; // Natural relaxed stroll (m/s)
+const AGENT_STRIDE_LEN = 1.48; // Meters per full 2-step cycle (keeps feet planted!)
+
+function findNearestWaypointIndex(x: number, z: number): number {
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < SCENE_WAYPOINTS.length; i += 1) {
+    const d = (SCENE_WAYPOINTS[i].x - x) ** 2 + (SCENE_WAYPOINTS[i].z - z) ** 2;
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+function nextRingStep(currentIdx: number, goalIdx: number): number {
+  const n = SCENE_WAYPOINTS.length;
+  if (currentIdx === goalIdx) return currentIdx;
+  const cw = (goalIdx - currentIdx + n) % n;
+  const ccw = (currentIdx - goalIdx + n) % n;
+  return cw <= ccw ? (currentIdx + 1) % n : (currentIdx - 1 + n) % n;
+}
 
 interface PersistedAgent3D {
   x: number;
   z: number;
-  startX: number;
-  startZ: number;
-  targetX: number;
-  targetZ: number;
-  walkStartMs: number;
-  walkDurationMs: number;
   waitUntilMs: number;
   phase: 'walking' | 'waiting';
   yaw: number;
   targetYaw: number;
   wpIndex: number;
+  goalWpIndex: number;
   walkPhase: number;
+  speed: number;
+  turnRate: number;
 }
 
 // Persisted across Casa <-> Chat view mode switches so characters never disappear or reset
@@ -136,18 +181,15 @@ const persisted3dAgents = new Map<string, PersistedAgent3D>();
 let persistedPrimaryAgent: PersistedAgent3D = {
   x: SCENE_WAYPOINTS[0].x,
   z: SCENE_WAYPOINTS[0].z,
-  startX: SCENE_WAYPOINTS[0].x,
-  startZ: SCENE_WAYPOINTS[0].z,
-  targetX: SCENE_WAYPOINTS[0].x,
-  targetZ: SCENE_WAYPOINTS[0].z,
-  walkStartMs: 0,
-  walkDurationMs: 2200,
   waitUntilMs: 0,
   phase: 'waiting',
   yaw: 0.4,
   targetYaw: 0.4,
   wpIndex: 0,
+  goalWpIndex: 0,
   walkPhase: 0,
+  speed: 0,
+  turnRate: 0,
 };
 
 interface InteractiveHouse3DProps {
@@ -168,6 +210,10 @@ interface InteractiveHouse3DProps {
 interface CharacterRig {
   group: THREE.Group;
   bodyPivot: THREE.Group;
+  glbInstance: GlbCharacterInstance | null;
+  modelUrl: string;
+  seed: number;
+  disposed: boolean;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
   leftArm: THREE.Group;
@@ -275,6 +321,8 @@ function createTextSprite(
 
 function createCharacterRig(opts: {
   id: string;
+  modelUrl: string;
+  seed: number;
   shirtHex: string;
   pantsHex: string;
   hairHex: string;
@@ -448,9 +496,13 @@ function createCharacterRig(opts: {
 
   group.scale.setScalar(opts.scale);
 
-  return {
+  const rig: CharacterRig = {
     group,
     bodyPivot,
+    glbInstance: null,
+    modelUrl: opts.modelUrl,
+    seed: opts.seed,
+    disposed: false,
     leftLeg,
     rightLeg,
     leftArm,
@@ -463,6 +515,24 @@ function createCharacterRig(opts: {
     hitbox,
     accentHex: opts.accentHex,
   };
+
+  // Load realistic Ready Player Me GLB model (cached across Casa <-> Chat switches)
+  loadCharacterGltf(opts.modelUrl)
+    .then((gltf) => {
+      if (rig.disposed) return;
+      const inst = instantiateGlbCharacter(gltf, 2.02, opts.castShadow);
+      inst.wrapper.userData.isCachedGlb = true;
+      poseGlbCharacter(inst, false, 0, performance.now(), false, opts.seed);
+      rig.glbInstance = inst;
+      rig.bodyPivot.visible = false;
+      rig.group.add(inst.wrapper);
+      rig.badgeSprite.position.y = inst.topY + 0.56;
+    })
+    .catch((err) => {
+      console.warn('Falha ao carregar personagem GLB, mantendo fallback:', opts.modelUrl, err);
+    });
+
+  return rig;
 }
 
 function createCrossRig(api: ApiHealthResult, castShadow: boolean): CrossRig {
@@ -569,13 +639,13 @@ function createCrossRig(api: ApiHealthResult, castShadow: boolean): CrossRig {
 }
 
 function disposeObjectTree(obj: THREE.Object3D): void {
-  obj.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (mesh.geometry) {
-      mesh.geometry.dispose();
-    }
-    const mat = (mesh as THREE.Mesh | THREE.Sprite).material;
-    if (!mat) return;
+  if (obj.userData?.isCachedGlb) return;
+  const mesh = obj as THREE.Mesh;
+  if (mesh.geometry) {
+    mesh.geometry.dispose();
+  }
+  const mat = (mesh as THREE.Mesh | THREE.Sprite).material;
+  if (mat) {
     const mats = Array.isArray(mat) ? mat : [mat];
     for (const m of mats) {
       const std = m as THREE.MeshStandardMaterial;
@@ -586,7 +656,10 @@ function disposeObjectTree(obj: THREE.Object3D): void {
       if (std.emissiveMap) std.emissiveMap.dispose();
       m.dispose();
     }
-  });
+  }
+  for (const child of obj.children) {
+    disposeObjectTree(child);
+  }
 }
 
 function computeCemeteryCrossCoords(count: number): Array<{ x: number; z: number }> {
@@ -653,7 +726,7 @@ function createSkyDome(): THREE.Mesh {
   return new THREE.Mesh(geo, mat);
 }
 
-function createFlatGreenGroundTexture(): THREE.CanvasTexture {
+function createFlatGreenGroundTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const size = 512;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -696,7 +769,8 @@ function createFlatGreenGroundTexture(): THREE.CanvasTexture {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(18, 18);
+  texture.repeat.set(20, 20);
+  texture.anisotropy = maxAnisotropy;
   return texture;
 }
 
@@ -733,12 +807,7 @@ export function House3DScene({
   const [dockExpanded, setDockExpanded] = useState<boolean>(true);
   const [hoveredApi, setHoveredApi] = useState<ApiHealthResult | null>(null);
   const [selectedApi, setSelectedApi] = useState<ApiHealthResult | null>(null);
-  const [cabinProgress, setCabinProgress] = useState<number>(0);
-  const [cabinLoadedMb, setCabinLoadedMb] = useState<number>(0);
-  const [cabinReady, setCabinReady] = useState<boolean>(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
-  const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   // Derived API states — identical semantics to InteractiveHouseView
   const primaryHealth = useMemo(
@@ -880,11 +949,7 @@ export function House3DScene({
     let rafId: number | null = null;
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    setLoadError(null);
     setWebglError(null);
-    setCabinReady(false);
-    setCabinProgress(0);
-    setCabinLoadedMb(0);
 
     // Detect software WebGL safely before creating renderer
     let isSoftwareGl = false;
@@ -1001,7 +1066,8 @@ export function House3DScene({
     controls.addEventListener('start', cancelCameraGoal);
 
     // Flat green meadow ground plane at y = 0
-    const grassTexture = createFlatGreenGroundTexture();
+    const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
+    const grassTexture = createFlatGreenGroundTexture(maxAnisotropy);
     const flatGround = new THREE.Mesh(
       new THREE.PlaneGeometry(240, 240),
       new THREE.MeshStandardMaterial({
@@ -1017,13 +1083,26 @@ export function House3DScene({
     scene.add(flatGround);
 
     // Containers for dynamic content
-    const cabinGroup = new THREE.Group();
+    const houseGroup = new THREE.Group();
+    const treesGroup = new THREE.Group();
     const cemeteryGroup = new THREE.Group();
     const crossesGroup = new THREE.Group();
     const charactersGroup = new THREE.Group();
-    scene.add(cabinGroup, cemeteryGroup, crossesGroup, charactersGroup);
+    scene.add(houseGroup, treesGroup, cemeteryGroup, crossesGroup, charactersGroup);
 
-    let cabinRoot: THREE.Object3D | null = null;
+    // Procedural spacious unfurnished Three.js house + analytical collision/floor sampler
+    const houseLayout: HouseLayoutData = createProceduralHouse({
+      position: HOUSE_POS,
+      castShadow: !isSoftwareGl,
+      isSoftwareGl,
+      maxAnisotropy,
+    });
+    houseGroup.add(houseLayout.group);
+
+    for (const tr of PERIMETER_TREES) {
+      treesGroup.add(createProceduralTree(tr.x, tr.z, tr.scale, !isSoftwareGl));
+    }
+
     const groundHeightAt = (_x: number, _z: number): number => 0;
 
     // Cemetery base patch, weathered wooden fence & plaque (rebuilt after terrain loads to hug ground!)
@@ -1146,14 +1225,6 @@ export function House3DScene({
       cemeteryGroup.add(plaqueBadgeObj.sprite);
     };
 
-    const seatCabinOnTerrain = () => {
-      if (!cabinRoot) return;
-      cabinRoot.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(cabinRoot);
-      const bottomOffset = cabinRoot.position.y - box.min.y;
-      cabinRoot.position.y = bottomOffset - 0.02;
-    };
-
     // Dynamic entity rigs
     let mainRig: CharacterRig | null = null;
     const secondaryRigs = new Map<string, CharacterRig>();
@@ -1162,14 +1233,17 @@ export function House3DScene({
     const updateMainRig = () => {
       const s = stateRef.current;
       if (!mainRig) {
+        const mainId = s.primaryHealth?.id || '__primary__';
         mainRig = createCharacterRig({
-          id: s.primaryHealth?.id || '__primary__',
+          id: mainId,
+          modelUrl: pickCharacterModelUrl(mainId, 0, true),
+          seed: 0.17,
           shirtHex: '#2563eb',
           pantsHex: '#1f2937',
           hairHex: '#271e1a',
           skinHex: '#f1c6a5',
           accentHex: '#38bdf8',
-          scale: 1.12,
+          scale: 1.08,
           title: s.primaryDisplayName,
           subtitle: s.primaryDisplayLabel,
           castShadow: !isSoftwareGl,
@@ -1208,6 +1282,7 @@ export function House3DScene({
       const activeIds = new Set(s.secondaryOnlineApis.map((a) => a.id));
       for (const [id, rig] of Array.from(secondaryRigs.entries())) {
         if (!activeIds.has(id)) {
+          rig.disposed = true;
           charactersGroup.remove(rig.group);
           disposeObjectTree(rig.group);
           secondaryRigs.delete(id);
@@ -1225,18 +1300,15 @@ export function House3DScene({
           persisted3dAgents.set(api.id, {
             x: wp.x + jx,
             z: wp.z + jz,
-            startX: wp.x + jx,
-            startZ: wp.z + jz,
-            targetX: wp.x + jx,
-            targetZ: wp.z + jz,
-            walkStartMs: now,
-            walkDurationMs: 2400,
             waitUntilMs: now + 800 + idx * 600,
             phase: 'waiting',
             yaw: 0,
             targetYaw: 0,
             wpIndex,
+            goalWpIndex: wpIndex,
             walkPhase: (idx * 0.31) % 1,
+            speed: 0,
+            turnRate: 0,
           });
         }
 
@@ -1245,12 +1317,14 @@ export function House3DScene({
           const pal = getApiPalette(api.id, idx);
           rig = createCharacterRig({
             id: api.id,
+            modelUrl: pickCharacterModelUrl(api.id, idx, false),
+            seed: (idx + 1) * 1.37,
             shirtHex: pal.shirt,
             pantsHex: '#1f2937',
             hairHex: pal.hair,
             skinHex: '#e9bda0',
             accentHex: pal.accent,
-            scale: 0.94,
+            scale: 0.96,
             title: api.keyName,
             subtitle: 'online',
             castShadow: !isSoftwareGl,
@@ -1303,87 +1377,8 @@ export function House3DScene({
     rebuildCemeteryFence();
     syncEntities();
 
-    // Load optimized stone cabin GLB via GLTFLoader + MeshoptDecoder
-    const loader = new GLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
-
-    const startCabinLoad = () => {
-      if (disposed) return;
-      loader.load(
-        CABIN_URL,
-        (gltf) => {
-          if (disposed) {
-            disposeObjectTree(gltf.scene);
-            return;
-          }
-          const root = gltf.scene;
-          root.traverse((obj) => {
-            const mesh = obj as THREE.Mesh;
-            if (!mesh.isMesh) return;
-            if (!isSoftwareGl) {
-              mesh.castShadow = true;
-              mesh.receiveShadow = true;
-            }
-            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-            mats.forEach((m) => {
-              const std = m as THREE.MeshStandardMaterial;
-              if (!std) return;
-              if (std.transparent && std.opacity < 0.92) {
-                std.depthWrite = false;
-              }
-            });
-          });
-
-          root.updateMatrixWorld(true);
-          const box = new THREE.Box3().setFromObject(root);
-          const size = new THREE.Vector3();
-          const center = new THREE.Vector3();
-          box.getSize(size);
-          box.getCenter(center);
-
-          const maxHoriz = Math.max(size.x, size.z, 1);
-          // Real-world spacious scale (35m wide ≈ ~3.8m+ ceilings per floor inside!)
-          const targetSpan = 35;
-          const scale = targetSpan / maxHoriz;
-          root.scale.setScalar(scale);
-          root.position.set(
-            CABIN_POS.x - center.x * scale,
-            -box.min.y * scale,
-            CABIN_POS.z - center.z * scale
-          );
-          root.updateMatrixWorld(true);
-
-          cabinRoot = root;
-          cabinGroup.add(root);
-          seatCabinOnTerrain();
-          bakeCabinCollision(root);
-          setCabinProgress(100);
-          setCabinReady(true);
-        },
-        (event) => {
-          if (disposed) return;
-          setCabinLoadedMb(Math.round((event.loaded / (1024 * 1024)) * 10) / 10);
-          if (event.total > 0) {
-            setCabinProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
-          }
-        },
-        (err) => {
-          if (disposed) return;
-          console.error('Erro ao carregar cabana 3D:', err);
-          const detail = err instanceof Error ? err.message : '';
-          setLoadError(
-            detail
-              ? `Não foi possível carregar a cabana 3D (${detail}).`
-              : 'Não foi possível carregar o modelo da cabana 3D.'
-          );
-        }
-      );
-    };
-
-    if (MeshoptDecoder.ready) {
-      MeshoptDecoder.ready.then(startCabinLoad).catch(startCabinLoad);
-    } else {
-      startCabinLoad();
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
     }
 
     // Throttled pointer raycasting for hover & click on characters and crosses
@@ -1415,177 +1410,8 @@ export function House3DScene({
       return apiByIdRef.current.get(apiId) || null;
     };
 
-    // Lightweight baked 2D collision + floor-height grid for solid walls & walkable floors
-    interface CabinCollisionGrid {
-      minX: number;
-      minZ: number;
-      cell: number;
-      cols: number;
-      rows: number;
-      solid: Uint8Array;
-      floorY: Float32Array;
-    }
-    let collisionGrid: CabinCollisionGrid | null = null;
-
-    const bakeCabinCollision = (root: THREE.Object3D) => {
-      root.updateMatrixWorld(true);
-      const bounds = new THREE.Box3().setFromObject(root);
-      const pad = 1.4;
-      const cell = 0.28;
-      const minX = bounds.min.x - pad;
-      const maxX = bounds.max.x + pad;
-      const minZ = bounds.min.z - pad;
-      const maxZ = bounds.max.z + pad;
-      const cols = Math.max(1, Math.ceil((maxX - minX) / cell));
-      const rows = Math.max(1, Math.ceil((maxZ - minZ) / cell));
-      const solid = new Uint8Array(cols * rows);
-      const floorY = new Float32Array(cols * rows);
-
-      const markSolid = (wx: number, wz: number) => {
-        const ix = Math.floor((wx - minX) / cell);
-        const iz = Math.floor((wz - minZ) / cell);
-        if (ix >= 0 && ix < cols && iz >= 0 && iz < rows) {
-          solid[iz * cols + ix] = 1;
-        }
-      };
-
-      // Slice above the ~1.3m raised porch/interior floor at waist, chest & head height
-      const sliceHeights = [2.15, 2.75, 3.35];
-      const vA = new THREE.Vector3();
-      const vB = new THREE.Vector3();
-      const vC = new THREE.Vector3();
-      const e1 = new THREE.Vector3();
-      const e2 = new THREE.Vector3();
-      const normal = new THREE.Vector3();
-      const hitPts: Array<[number, number]> = [];
-
-      const intersectEdgeAtY = (p: THREE.Vector3, q: THREE.Vector3, yPlane: number) => {
-        const dy = q.y - p.y;
-        const dP = p.y - yPlane;
-        const dQ = q.y - yPlane;
-        if ((dP < 0 && dQ < 0) || (dP > 0 && dQ > 0)) return;
-        if (Math.abs(dy) < 1e-6) return;
-        const t = (yPlane - p.y) / dy;
-        if (t >= 0 && t <= 1) {
-          hitPts.push([p.x + (q.x - p.x) * t, p.z + (q.z - p.z) * t]);
-        }
-      };
-
-      const rasterizeSegment = (x0: number, z0: number, x1: number, z1: number) => {
-        const dist = Math.hypot(x1 - x0, z1 - z0);
-        const steps = Math.max(1, Math.ceil(dist / (cell * 0.45)));
-        for (let s = 0; s <= steps; s += 1) {
-          const t = s / steps;
-          markSolid(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t);
-        }
-      };
-
-      const pointInTriXZ = (
-        px: number,
-        pz: number,
-        ax: number,
-        az: number,
-        bx: number,
-        bz: number,
-        cx: number,
-        cz: number
-      ) => {
-        const d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz);
-        const d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz);
-        const d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az);
-        const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-        const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-        return !(hasNeg && hasPos);
-      };
-
-      root.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh || !mesh.geometry) return;
-        const posAttr = mesh.geometry.getAttribute('position');
-        if (!posAttr) return;
-        const matRaw = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-        const matStd = matRaw as THREE.MeshStandardMaterial | undefined;
-        const matName = matStd?.name || '';
-        // Treat translucent glass/patio doors as pass-through openings so the cabin stays enterable
-        const isGlassOrDoorOpening = Boolean(
-          matStd &&
-            (matStd.transparent ||
-              matStd.opacity < 0.88 ||
-              /glass|resin|translucent|vitre|window/i.test(matName))
-        );
-        const idxAttr = mesh.geometry.getIndex();
-        const wm = mesh.matrixWorld;
-        const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
-
-        for (let t = 0; t < triCount; t += 1) {
-          const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
-          const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
-          const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
-
-          vA.fromBufferAttribute(posAttr, i0).applyMatrix4(wm);
-          vB.fromBufferAttribute(posAttr, i1).applyMatrix4(wm);
-          vC.fromBufferAttribute(posAttr, i2).applyMatrix4(wm);
-
-          const minY = Math.min(vA.y, vB.y, vC.y);
-          const maxY = Math.max(vA.y, vB.y, vC.y);
-          if (maxY < 0.02 || minY > 3.6) continue;
-
-          e1.subVectors(vB, vA);
-          e2.subVectors(vC, vA);
-          normal.crossVectors(e1, e2);
-          const len = normal.length();
-          if (len < 1e-6) continue;
-          const absNy = Math.abs(normal.y) / len;
-
-          // Horizontal walkable floor/porch/step surface (scaled cabin timber floor sits at ~1.33m)
-          if (absNy >= 0.7 && maxY <= 1.75) {
-            const avgY = (vA.y + vB.y + vC.y) / 3;
-            if (avgY >= 0.02 && avgY <= 1.65) {
-              const tMinX = Math.max(0, Math.floor((Math.min(vA.x, vB.x, vC.x) - minX) / cell));
-              const tMaxX = Math.min(cols - 1, Math.floor((Math.max(vA.x, vB.x, vC.x) - minX) / cell));
-              const tMinZ = Math.max(0, Math.floor((Math.min(vA.z, vB.z, vC.z) - minZ) / cell));
-              const tMaxZ = Math.min(rows - 1, Math.floor((Math.max(vA.z, vB.z, vC.z) - minZ) / cell));
-              if ((tMaxX - tMinX + 1) * (tMaxZ - tMinZ + 1) <= 12000) {
-                for (let iz = tMinZ; iz <= tMaxZ; iz += 1) {
-                  const cz = minZ + (iz + 0.5) * cell;
-                  for (let ix = tMinX; ix <= tMaxX; ix += 1) {
-                    const cx = minX + (ix + 0.5) * cell;
-                    if (pointInTriXZ(cx, cz, vA.x, vA.z, vB.x, vB.z, vC.x, vC.z)) {
-                      const gi = iz * cols + ix;
-                      if (avgY > floorY[gi]) floorY[gi] = avgY;
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // Vertical/angled solid wall & obstacle slices above porch deck height
-          if (!isGlassOrDoorOpening && absNy < 0.65 && maxY >= 2.0 && minY <= 3.5) {
-            for (const sy of sliceHeights) {
-              if (minY > sy || maxY < sy) continue;
-              hitPts.length = 0;
-              intersectEdgeAtY(vA, vB, sy);
-              intersectEdgeAtY(vB, vC, sy);
-              intersectEdgeAtY(vC, vA, sy);
-              if (hitPts.length >= 2) {
-                rasterizeSegment(hitPts[0][0], hitPts[0][1], hitPts[1][0], hitPts[1][1]);
-              }
-            }
-          }
-        }
-      });
-
-      collisionGrid = { minX, minZ, cell, cols, rows, solid, floorY };
-    };
-
     const sampleFloorY = (x: number, z: number): number => {
-      if (!collisionGrid) return 0;
-      const { minX, minZ, cell, cols, rows, floorY } = collisionGrid;
-      const ix = Math.floor((x - minX) / cell);
-      const iz = Math.floor((z - minZ) / cell);
-      if (ix < 0 || ix >= cols || iz < 0 || iz >= rows) return 0;
-      return floorY[iz * cols + ix] || 0;
+      return houseLayout.sampleFloorY(x, z);
     };
 
     const distToSegment2D = (
@@ -1604,8 +1430,26 @@ export function House3DScene({
       return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
     };
 
-    const isPositionBlocked = (x: number, z: number, currentFootY: number): boolean => {
+    const isPositionBlocked = (x: number, z: number, _currentFootY: number): boolean => {
       if (Math.abs(x) > FP_BOUNDS || Math.abs(z) > FP_BOUNDS) return true;
+
+      // Exact circle-vs-AABB collision against procedural house walls, sills, & porch columns
+      const rSq = FP_PLAYER_RADIUS * FP_PLAYER_RADIUS;
+      for (const box of houseLayout.colliders) {
+        const closestX = Math.max(box.minX, Math.min(x, box.maxX));
+        const closestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
+        const dx = x - closestX;
+        const dz = z - closestZ;
+        if (dx * dx + dz * dz < rSq) return true;
+      }
+
+      // Perimeter tree trunks
+      for (const tr of PERIMETER_TREES) {
+        const dx = x - tr.x;
+        const dz = z - tr.z;
+        const rad = FP_PLAYER_RADIUS + 0.42 * tr.scale;
+        if (dx * dx + dz * dz < rad * rad) return true;
+      }
 
       // Cemetery wooden fence rails (front stays wide open so user walks right in)
       const cx0 = CEMETERY_POS.x - CEMETERY_SIZE.w / 2;
@@ -1623,22 +1467,6 @@ export function House3DScene({
         const dz = z - cr.group.position.z;
         if (dx * dx + dz * dz < (FP_PLAYER_RADIUS + 0.44) * (FP_PLAYER_RADIUS + 0.44)) {
           return true;
-        }
-      }
-
-      // Baked cabin wall & step-height grid
-      if (collisionGrid) {
-        const { minX, minZ, cell, cols, rows, solid, floorY } = collisionGrid;
-        // Sample center + 8 points around human body radius
-        for (let i = 0; i < 9; i += 1) {
-          const sx = i === 0 ? x : x + Math.cos(((i - 1) * Math.PI) / 4) * FP_PLAYER_RADIUS;
-          const sz = i === 0 ? z : z + Math.sin(((i - 1) * Math.PI) / 4) * FP_PLAYER_RADIUS;
-          const ix = Math.floor((sx - minX) / cell);
-          const iz = Math.floor((sz - minZ) / cell);
-          if (ix < 0 || ix >= cols || iz < 0 || iz >= rows) continue;
-          const gi = iz * cols + ix;
-          if (solid[gi] === 1) return true;
-          if (i === 0 && floorY[gi] - currentFootY > FP_MAX_STEP_UP) return true;
         }
       }
 
@@ -1698,8 +1526,8 @@ export function House3DScene({
       fpState.bobAmount = 0;
       fpState.landingDip = 0;
       camera.position.set(fpState.posX, fpState.footY + FP_EYE_HEIGHT, fpState.posZ);
-      const dx = CABIN_POS.x - fpState.posX;
-      const dz = CABIN_POS.z - fpState.posZ;
+      const dx = HOUSE_POS.x - fpState.posX;
+      const dz = HOUSE_POS.z - fpState.posZ;
       fpState.yaw = Math.atan2(-dx, -dz);
       fpState.pitch = 0.02;
       applyFpRotation();
@@ -1831,74 +1659,211 @@ export function House3DScene({
     });
     resizeObserver.observe(container);
 
-    // Advance agent movement smoothly
+    // Rescue helper: keep every agent strictly outside the house footprint & colliders
+    const houseSafeBox = {
+      minX: houseLayout.footprint.minX - 1.1,
+      maxX: houseLayout.footprint.maxX + 1.1,
+      minZ: houseLayout.footprint.minZ - 1.1,
+      maxZ: houseLayout.footprint.maxZ + 1.1,
+    };
+
+    const isAgentInsideHouseZone = (x: number, z: number) =>
+      x > houseSafeBox.minX &&
+      x < houseSafeBox.maxX &&
+      z > houseSafeBox.minZ &&
+      z < houseSafeBox.maxZ;
+
+    const ensureAgentOutsideHouse = (agent: PersistedAgent3D) => {
+      if (isAgentInsideHouseZone(agent.x, agent.z) || isPositionBlocked(agent.x, agent.z, 0)) {
+        const safeIdx = findNearestWaypointIndex(agent.x, agent.z);
+        const wp = SCENE_WAYPOINTS[safeIdx];
+        agent.x = wp.x;
+        agent.z = wp.z;
+        agent.wpIndex = safeIdx;
+        agent.goalWpIndex = safeIdx;
+        agent.phase = 'waiting';
+        agent.speed = 0;
+      }
+    };
+
+    ensureAgentOutsideHouse(persistedPrimaryAgent);
+    persisted3dAgents.forEach((a) => ensureAgentOutsideHouse(a));
+
+    // Smooth steering helper that walks strictly around the outside perimeter + slides off obstacles
+    const moveAgentToward = (
+      agent: PersistedAgent3D,
+      tx: number,
+      tz: number,
+      dt: number,
+      selfId: string,
+      maxSpeed: number
+    ): number => {
+      const dx = tx - agent.x;
+      const dz = tz - agent.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.05) {
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 7.5, dt);
+        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
+        return dist;
+      }
+
+      // Gently slow down as the character arrives at the stop point
+      const arriveFactor = Math.min(1, dist / 1.45);
+      const targetSpeed = maxSpeed * Math.max(0.32, arriveFactor);
+      agent.speed = THREE.MathUtils.damp(agent.speed, targetSpeed, 5.2, dt);
+
+      // Desired direction + subtle soft avoidance from neighboring agents
+      let dirX = dx / dist;
+      let dirZ = dz / dist;
+
+      const pushApart = (other: PersistedAgent3D, otherId: string) => {
+        if (otherId === selfId) return;
+        const ox = agent.x - other.x;
+        const oz = agent.z - other.z;
+        const od = Math.hypot(ox, oz);
+        if (od > 0.01 && od < 1.35) {
+          const strength = ((1.35 - od) / 1.35) * 0.65;
+          dirX += (ox / od) * strength;
+          dirZ += (oz / od) * strength;
+        }
+      };
+
+      pushApart(persistedPrimaryAgent, '__primary__');
+      persisted3dAgents.forEach((other, oid) => pushApart(other, oid));
+
+      const norm = Math.hypot(dirX, dirZ) || 1;
+      dirX /= norm;
+      dirZ /= norm;
+
+      const prevYaw = agent.yaw;
+      agent.targetYaw = Math.atan2(dirX, dirZ);
+      agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-6.2 * dt));
+      let dYaw = agent.yaw - prevYaw;
+      while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+      while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+      agent.turnRate = THREE.MathUtils.damp(agent.turnRate, dYaw / Math.max(0.008, dt), 6.0, dt);
+
+      const moveStep = Math.min(dist, agent.speed * dt);
+      const nx = agent.x + dirX * moveStep;
+      const nz = agent.z + dirZ * moveStep;
+
+      const blocked = (px: number, pz: number) =>
+        isAgentInsideHouseZone(px, pz) || isPositionBlocked(px, pz, 0);
+
+      let movedDist = 0;
+      if (!blocked(nx, nz)) {
+        movedDist = moveStep;
+        agent.x = nx;
+        agent.z = nz;
+      } else if (!blocked(nx, agent.z)) {
+        movedDist = Math.abs(nx - agent.x);
+        agent.x = nx;
+      } else if (!blocked(agent.x, nz)) {
+        movedDist = Math.abs(nz - agent.z);
+        agent.z = nz;
+      } else {
+        // Re-route cleanly to nearest outer ring node if ever pinched
+        agent.speed = 0;
+        const safeIdx = findNearestWaypointIndex(agent.x, agent.z);
+        agent.wpIndex = safeIdx;
+      }
+
+      agent.walkPhase = (agent.walkPhase + movedDist / AGENT_STRIDE_LEN) % 1;
+      return dist;
+    };
+
+    // Advance agent movement around the perimeter ring (never cutting through the house!)
     const advanceAgent = (
       agent: PersistedAgent3D,
+      selfId: string,
       now: number,
+      dt: number,
       allowWalk: boolean,
       forcedSpot: Waypoint3D | null
-    ): { moving: boolean; speedFactor: number } => {
+    ): { moving: boolean; speedNorm: number } => {
+      ensureAgentOutsideHouse(agent);
+
       if (forcedSpot) {
-        const dx = forcedSpot.x - agent.x;
-        const dz = forcedSpot.z - agent.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist > 0.25) {
-          const step = Math.min(dist, 0.085);
-          agent.x += (dx / dist) * step;
-          agent.z += (dz / dist) * step;
-          agent.targetYaw = Math.atan2(dx, dz);
-          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 0.14);
-          agent.walkPhase = (agent.walkPhase + 0.085) % 1;
-          return { moving: true, speedFactor: 1 };
+        const goalIdx = findNearestWaypointIndex(forcedSpot.x, forcedSpot.z);
+        const directDist = Math.hypot(forcedSpot.x - agent.x, forcedSpot.z - agent.z);
+
+        // Walk around the perimeter ring first if far away from forced front-lawn spot
+        if (directDist > 7.5 && agent.wpIndex !== goalIdx) {
+          const nextIdx = nextRingStep(agent.wpIndex, goalIdx);
+          const wp = SCENE_WAYPOINTS[nextIdx];
+          const d = moveAgentToward(agent, wp.x, wp.z, dt, selfId, AGENT_WALK_SPEED * 1.15);
+          if (d < 0.7) {
+            agent.wpIndex = nextIdx;
+          }
+          return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
         }
+
+        const d = moveAgentToward(
+          agent,
+          forcedSpot.x,
+          forcedSpot.z,
+          dt,
+          selfId,
+          AGENT_WALK_SPEED * 1.1
+        );
+        if (d > 0.35) {
+          return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
+        }
+
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 8.0, dt);
+        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
         if (forcedSpot.faceX !== undefined && forcedSpot.faceZ !== undefined) {
           agent.targetYaw = Math.atan2(forcedSpot.faceX - agent.x, forcedSpot.faceZ - agent.z);
-          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 0.12);
+          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-5.0 * dt));
         }
-        return { moving: false, speedFactor: 0 };
+        return { moving: false, speedNorm: 0 };
       }
 
       if (!allowWalk) {
-        return { moving: false, speedFactor: 0 };
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 7.5, dt);
+        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
+        return { moving: false, speedNorm: 0 };
       }
 
       if (agent.phase === 'waiting') {
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 7.5, dt);
+        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
+        const curWp = SCENE_WAYPOINTS[agent.wpIndex] || SCENE_WAYPOINTS[0];
+        if (curWp.faceX !== undefined && curWp.faceZ !== undefined) {
+          agent.targetYaw = Math.atan2(curWp.faceX - agent.x, curWp.faceZ - agent.z);
+          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-3.4 * dt));
+        }
         if (now >= agent.waitUntilMs) {
-          let nextIdx = Math.floor(Math.random() * SCENE_WAYPOINTS.length);
-          if (nextIdx === agent.wpIndex) {
-            nextIdx = (nextIdx + 1) % SCENE_WAYPOINTS.length;
+          let goalIdx = Math.floor(Math.random() * SCENE_WAYPOINTS.length);
+          if (goalIdx === agent.wpIndex) {
+            goalIdx = (goalIdx + 2) % SCENE_WAYPOINTS.length;
           }
-          const wp = SCENE_WAYPOINTS[nextIdx];
-          const dist = Math.hypot(wp.x - agent.x, wp.z - agent.z);
-          agent.startX = agent.x;
-          agent.startZ = agent.z;
-          agent.targetX = wp.x;
-          agent.targetZ = wp.z;
-          agent.walkStartMs = now;
-          agent.walkDurationMs = Math.min(6200, Math.max(2400, dist * 380));
-          agent.targetYaw = Math.atan2(wp.x - agent.x, wp.z - agent.z);
+          agent.goalWpIndex = goalIdx;
           agent.phase = 'walking';
-          agent.wpIndex = nextIdx;
         }
-        return { moving: false, speedFactor: 0 };
+        return { moving: false, speedNorm: 0 };
       }
 
-      const rawT = Math.min(1, (now - agent.walkStartMs) / agent.walkDurationMs);
-      const eased = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
-      agent.x = agent.startX + (agent.targetX - agent.startX) * eased;
-      agent.z = agent.startZ + (agent.targetZ - agent.startZ) * eased;
-      agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 0.12);
-      agent.walkPhase = ((now - agent.walkStartMs) / 620) % 1;
+      // Walk step-by-step along adjacent perimeter nodes so paths ALWAYS clear the house & cemetery
+      const targetIdx =
+        agent.wpIndex === agent.goalWpIndex
+          ? agent.goalWpIndex
+          : nextRingStep(agent.wpIndex, agent.goalWpIndex);
+      const wp = SCENE_WAYPOINTS[targetIdx] || SCENE_WAYPOINTS[0];
+      const dist = moveAgentToward(agent, wp.x, wp.z, dt, selfId, AGENT_WALK_SPEED);
 
-      if (rawT >= 1) {
-        const wp = SCENE_WAYPOINTS[agent.wpIndex] || SCENE_WAYPOINTS[0];
-        agent.phase = 'waiting';
-        agent.waitUntilMs = now + wp.waitMs;
-        if (wp.faceX !== undefined && wp.faceZ !== undefined) {
-          agent.targetYaw = Math.atan2(wp.faceX - agent.x, wp.faceZ - agent.z);
+      if (dist < 0.72) {
+        agent.wpIndex = targetIdx;
+        if (agent.wpIndex === agent.goalWpIndex) {
+          agent.phase = 'waiting';
+          agent.waitUntilMs = now + wp.waitMs + Math.random() * 1400;
+          if (wp.faceX !== undefined && wp.faceZ !== undefined) {
+            agent.targetYaw = Math.atan2(wp.faceX - agent.x, wp.faceZ - agent.z);
+          }
+          return { moving: false, speedNorm: 0 };
         }
       }
-      return { moving: true, speedFactor: 1 };
+      return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
     };
 
     const poseCharacter = (
@@ -1906,11 +1871,26 @@ export function House3DScene({
       agent: PersistedAgent3D,
       moving: boolean,
       now: number,
-      isWorking = false
+      isWorking = false,
+      speedNorm = 1
     ) => {
       const y = groundHeightAt(agent.x, agent.z);
       rig.group.position.set(agent.x, y, agent.z);
       rig.group.rotation.y = agent.yaw;
+
+      if (rig.glbInstance) {
+        poseGlbCharacter(
+          rig.glbInstance,
+          moving,
+          agent.walkPhase,
+          now,
+          isWorking,
+          rig.seed,
+          speedNorm,
+          agent.turnRate
+        );
+        return;
+      }
 
       if (moving) {
         const swing = Math.sin(agent.walkPhase * Math.PI * 2) * 0.55;
@@ -2125,9 +2105,11 @@ export function House3DScene({
             : s.sophiaMode === 'working'
               ? WORK_SPOT
               : null;
-        const { moving } = advanceAgent(
+        const { moving, speedNorm } = advanceAgent(
           persistedPrimaryAgent,
+          '__primary__',
           now,
+          dt,
           s.routineEnabled,
           forced
         );
@@ -2136,7 +2118,8 @@ export function House3DScene({
           persistedPrimaryAgent,
           moving,
           now,
-          !moving && s.sophiaMode === 'working'
+          !moving && s.sophiaMode === 'working',
+          speedNorm
         );
       }
 
@@ -2144,8 +2127,8 @@ export function House3DScene({
       secondaryRigs.forEach((rig, id) => {
         const agent = persisted3dAgents.get(id);
         if (!agent) return;
-        const { moving } = advanceAgent(agent, now, s.routineEnabled, null);
-        poseCharacter(rig, agent, moving, now, false);
+        const { moving, speedNorm } = advanceAgent(agent, id, now, dt, s.routineEnabled, null);
+        poseCharacter(rig, agent, moving, now, false, speedNorm);
       });
 
       renderer.render(scene, camera);
@@ -2183,12 +2166,16 @@ export function House3DScene({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
+      if (mainRig) mainRig.disposed = true;
+      secondaryRigs.forEach((r) => {
+        r.disposed = true;
+      });
       disposeObjectTree(scene);
       envTarget.dispose();
       pmrem.dispose();
       renderer.dispose();
     };
-  }, [reloadNonce]);
+  }, []);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#11151d] text-slate-100">
@@ -2293,38 +2280,6 @@ export function House3DScene({
             <div className="max-w-sm rounded-lg border border-red-500/30 bg-[#1a1318] p-4 text-xs text-red-200">
               {webglError}
             </div>
-          </div>
-        )}
-
-        {/* Stream progress indicator while optimized 16.4 MB cabin loads */}
-        {!webglError && !cabinReady && !loadError && (
-          <div className="pointer-events-none absolute right-3 top-3 w-56 rounded-lg border border-slate-700/80 bg-[#0d131e]/92 px-3 py-2 text-[11px] text-slate-100 shadow-lg">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate font-medium">Carregando cabana 3D…</span>
-              <span className="tabular-nums font-semibold text-sky-300">
-                {cabinProgress > 0 ? `${cabinProgress}%` : `${cabinLoadedMb} MB`}
-              </span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full rounded-full bg-sky-400 transition-all duration-150"
-                style={{ width: `${Math.max(8, cabinProgress)}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Load error banner with retry */}
-        {loadError && (
-          <div className="absolute right-3 top-3 flex items-center gap-2 rounded-lg border border-red-500/50 bg-[#1f1215]/95 px-3 py-2 text-[11px] text-red-200 shadow-lg">
-            <span>{loadError}</span>
-            <button
-              type="button"
-              onClick={() => setReloadNonce((n) => n + 1)}
-              className="rounded border border-red-400/40 bg-red-500/20 px-2 py-0.5 font-medium text-red-100 hover:bg-red-500/30"
-            >
-              Tentar
-            </button>
           </div>
         )}
 
@@ -2467,12 +2422,6 @@ export function House3DScene({
           </div>
         )}
 
-        {/* Quiet attribution credit for downloaded CC-BY Sketchfab cabin model */}
-        {!compact && (
-          <div className="pointer-events-none absolute bottom-2 right-3 text-[10px] text-slate-900/75 font-medium">
-            Cabana 3D: MarMel-Bali (CC BY)
-          </div>
-        )}
       </div>
     </div>
   );
