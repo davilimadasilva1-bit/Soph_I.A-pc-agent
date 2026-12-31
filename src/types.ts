@@ -172,6 +172,22 @@ export interface AgentTraceStep {
   timestamp: string;
 }
 
+export interface AgentMediaItem {
+  id: string;
+  src: string;
+  title: string;
+  source: 'local' | 'url' | 'inline';
+  path?: string;
+  timestamp: string;
+}
+
+export interface AgentActivityEntry {
+  id: string;
+  label: string;
+  status: 'running' | 'done' | 'error' | 'denied';
+  timestamp: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -179,6 +195,7 @@ export interface ChatMessage {
   timestamp: string;
   model?: string;
   traces?: AgentTraceStep[];
+  media?: AgentMediaItem[];
   pendingApproval?: PendingApproval;
   stepWarning?: string;
   error?: string;
@@ -580,4 +597,15 @@ export interface ErrorLogDigestResponse {
   totalOccurrences: number;
 }
 
-
+export type SophiaMode = 'idle' | 'chatting' | 'working';
+export type AgentProfile = 'general' | 'social_browser';
+export type CharacterEmotion =
+  | 'neutral'
+  | 'happy'
+  | 'sad'
+  | 'angry'
+  | 'deny'
+  | 'wave'
+  | 'thinking'
+  | 'celebrate'
+  | 'look_up';

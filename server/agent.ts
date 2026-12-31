@@ -1,10 +1,15 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { GoogleGenAI, type Content, type FunctionCall, type Part } from '@google/genai';
 import type {
+  AgentMediaItem,
+  AgentProfile,
   AgentTraceStep,
   ApiFormat,
   PendingApproval,
   PermissionAction,
+  PermissionPolicy,
   VaultProviderId,
 } from '../src/types.ts';
 import { appendAuditLog, loadMcpServers, loadPolicy } from './storage.ts';
@@ -17,6 +22,7 @@ import {
   getActiveGeminiDeclarations,
   getActiveOpenAiTools,
   getToolMeta,
+  isToolAllowedForProfile,
 } from './mcp.ts';
 import {
   getPrimaryApiKey,
@@ -38,6 +44,7 @@ export interface AgentRuntimeConfig {
   extraHeaders: Record<string, string>;
   tokenSaver: boolean;
   maxSteps: number;
+  profile: AgentProfile;
 }
 
 const ALLOWED_MAX_STEPS = [10, 20, 30, 40, 50, 60] as const;
@@ -84,6 +91,7 @@ interface PendingSessionState {
   remainingCalls: UnifiedToolCall[];
   collectedResults: UnifiedToolResult[];
   traces: AgentTraceStep[];
+  media: AgentMediaItem[];
   stepsUsed: number;
   warnedAt80: boolean;
 }
@@ -136,7 +144,8 @@ function resolveRuntimeConfig(
   requestedApiKeyId?: string,
   requestedModel?: string,
   tokenSaver = true,
-  maxSteps?: number
+  maxSteps?: number,
+  profile: AgentProfile = 'general'
 ): AgentRuntimeConfig {
   const safeMaxSteps = normalizeMaxSteps(maxSteps);
   const entry = requestedApiKeyId ? getVaultKeyById(requestedApiKeyId) : getPrimaryApiKey();
@@ -184,6 +193,7 @@ function resolveRuntimeConfig(
       extraHeaders: parseExtraHeaders(entry.extraHeaders),
       tokenSaver,
       maxSteps: safeMaxSteps,
+      profile,
     };
   }
 
@@ -210,6 +220,7 @@ function resolveRuntimeConfig(
     extraHeaders: {},
     tokenSaver,
     maxSteps: safeMaxSteps,
+    profile,
   };
 }
 
@@ -280,6 +291,52 @@ function isLocalLlmEndpoint(url: string): boolean {
   } catch {
     return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(url.trim());
   }
+}
+
+function buildSocialBrowserSystemInstruction(runtime: AgentRuntimeConfig): string {
+  const policy = loadPolicy();
+  const mcpServers = loadMcpServers().filter((s) => s.enabled);
+
+  return [
+    'Você é a soph_I.A em MODO AGENTE (especialista em interação com navegadores e arquivos do PC).',
+    'Identidade obrigatória: Seu nome é unicamente soph_I.A. NUNCA use outro nome.',
+    'Responda em Português (Brasil), de forma direta, organizada e prática.',
+    'Especialidade principal:',
+    '- Publicação e gestão em redes sociais: YouTube (YouTube Studio), TikTok, Kwai e Instagram — localizar vídeos/miniaturas/legendas no PC, preparar títulos, descrições, hashtags e agendar ou auxiliar o envio no navegador.',
+    '- Consulta e análise de consoles/painéis: Firebase Console, Google Analytics (GA4), AdMob, Google Ads e Google Play Console — abrir painéis, navegar via ferramentas de navegador MCP conectadas, ler relatórios CSV/JSON/TXT exportados no PC e resumir métricas, receita, campanhas, crashes e instalações.',
+    'URLs de referência (use quando útil para abrir no navegador):',
+    '- Firebase Console: https://console.firebase.google.com',
+    '- Google Analytics: https://analytics.google.com',
+    '- AdMob: https://apps.admob.com',
+    '- Google Ads: https://ads.google.com',
+    '- Google Play Console: https://play.google.com/console',
+    '- YouTube Studio: https://studio.youtube.com',
+    '- TikTok Creator Center: https://www.tiktok.com/creator-center',
+    '- Kwai: https://www.kwai.com',
+    'Escopo de segurança EXCLUSIVO do Modo Agente:',
+    '1. Você SÓ possui ferramentas de navegador (web_fetch_snapshot, web_extract_links, web_download_file, desktop_open_target para URLs/pastas não executáveis e ferramentas externas de navegador/Playwright MCP se conectadas) e ferramentas de arquivos do PC (listar, localizar, ler, editar, criar e enviar para a lixeira).',
+    '2. Comandos CLI/shell, listagem de processos, clipboard, telemetria e controle arbitrário de janelas estão BLOQUEADOS neste modo. Nunca tente executá-los.',
+    '3. Nunca invente dados de métricas, senhas ou conteúdos de arquivos. Se uma página exigir login no navegador ou MCP de navegador (ex.: Playwright) não estiver conectado, abra a URL com desktop_open_target e/ou explique claramente o passo manual ou peça os dados exportados (CSV/JSON) no PC.',
+    '4. Ações irreversíveis ou públicas (publicar vídeo publicamente, alterar orçamento no Google Ads, excluir arquivos) exigem confirmação prévia do usuário. Exclusão de arquivos deve ser sempre via lixeira (soft delete).',
+    '5. Ao concluir uma automação com Playwright/navegador, feche a janela com browser_close se a ferramenta estiver disponível.',
+    '6. Imagens, capturas e prints são exibidos automaticamente nos 6 painéis da sala Studio 3D (e SOMENTE lá). Não insira imagens markdown (![...](...)) nas mensagens de chat — apenas cite brevemente o que está exibido no painel.',
+    `--- Estado atual ---`,
+    `Limite de etapas: ${runtime.maxSteps} | Escopo de arquivos: ${policy.scopeMode}`,
+    `Pastas autorizadas: ${policy.allowedRoots.join(', ')}`,
+    `MCPs ativos: ${mcpServers.map((s) => s.name).join(', ') || 'Nenhum'}`,
+    `Permissões: busca=${policy.capabilities.listAndFind}, leitura=${policy.capabilities.readFile}, edição=${policy.capabilities.createOrEditFile}, exclusão=${policy.capabilities.deleteFile}, navegador/mcp=${policy.capabilities.runMcpTool}`,
+  ].join('\n');
+}
+
+function buildLocalSocialBrowserInstruction(runtime: AgentRuntimeConfig): string {
+  const policy = loadPolicy();
+  return [
+    'Você é a soph_I.A em MODO AGENTE (especialista em navegador e arquivos do PC).',
+    'Foco: postagens no YouTube, TikTok e Kwai; consultas em Firebase, Google Analytics, AdMob, Google Ads e Play Console.',
+    'Use SOMENTE ferramentas de navegador e arquivos do PC (CLI, processos e controle de sistema estão bloqueados).',
+    `Escopo: ${policy.scopeMode} | Limite de etapas: ${runtime.maxSteps}.`,
+    'Confirme antes de publicar publicamente, alterar anúncios ou apagar arquivos (use lixeira). Responda curto em Português (Brasil).',
+  ].join('\n');
 }
 
 function buildLocalSystemInstruction(runtime: AgentRuntimeConfig): string {
@@ -567,10 +624,51 @@ function buildPendingApproval(call: UnifiedToolCall): PendingApproval {
   };
 }
 
-function precheckSecurity(call: UnifiedToolCall): string | null {
+const BLOCKED_OPEN_EXTENSIONS = new Set([
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.sh',
+  '.msi',
+  '.vbs',
+  '.js',
+  '.jse',
+  '.scr',
+  '.com',
+  '.jar',
+  '.reg',
+]);
+
+function precheckSecurity(call: UnifiedToolCall, profile: AgentProfile = 'general'): string | null {
   const name = call.name || '';
   const args = (call.args || {}) as Record<string, unknown>;
   const policy = loadPolicy();
+
+  if (profile === 'social_browser' && !isToolAllowedForProfile(name, profile)) {
+    return `Ferramenta "${name}" não permitida no Modo Agente (apenas navegador e arquivos do PC estão liberados).`;
+  }
+
+  if (profile === 'social_browser' && name === 'desktop_open_target') {
+    const rawTarget = String(args.target || '').trim();
+    if (!rawTarget) return 'Informe uma URL (http/https) ou pasta/arquivo de mídia.';
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawTarget) && !/^[a-zA-Z]:[\\/]/.test(rawTarget)) {
+      if (!/^https?:\/\//i.test(rawTarget)) {
+        return 'No Modo Agente, apenas URLs http:// ou https:// podem ser abertas no navegador.';
+      }
+      return null;
+    }
+    const ext = path.extname(rawTarget).toLowerCase();
+    if (BLOCKED_OPEN_EXTENSIONS.has(ext)) {
+      return `No Modo Agente, não é permitido abrir executáveis ou scripts (${ext}).`;
+    }
+    const check = resolveTargetPath(rawTarget, policy);
+    if (!check.ok) {
+      return check.reason || 'Caminho não permitido pelas Configurações.';
+    }
+    return null;
+  }
 
   if (policy.scopeMode === 'full_pc') {
     return null;
@@ -622,10 +720,186 @@ export interface AgentTurnOutput {
   text: string;
   model: string;
   traces: AgentTraceStep[];
+  media?: AgentMediaItem[];
   pendingApproval?: PendingApproval;
   stepWarning?: string;
   stepsUsed?: number;
   maxSteps?: number;
+}
+
+const RASTER_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const SAFE_INLINE_DATA_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_INLINE_MIME_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
+const MAX_LOCAL_MEDIA_BYTES = 15 * 1024 * 1024;
+const MAX_INLINE_DATA_CHARS = 4_500_000;
+const MAX_TURN_MEDIA = 16;
+
+function isRasterImagePath(candidate: string): boolean {
+  const clean = candidate.split('?')[0].split('#')[0].trim();
+  if (!clean) return false;
+  return RASTER_IMAGE_EXTS.has(path.extname(clean).toLowerCase());
+}
+
+function appendUniqueMedia(list: AgentMediaItem[], incoming: AgentMediaItem[]): void {
+  if (incoming.length === 0) return;
+  const seen = new Set(list.map((m) => m.src));
+  for (const item of incoming) {
+    if (list.length >= MAX_TURN_MEDIA) break;
+    if (!item.src || seen.has(item.src)) continue;
+    seen.add(item.src);
+    list.push(item);
+  }
+}
+
+function makeLocalMedia(
+  rawPath: string,
+  title: string | undefined,
+  policy: PermissionPolicy
+): AgentMediaItem | null {
+  const clean = rawPath.trim();
+  if (!clean || !isRasterImagePath(clean)) return null;
+  try {
+    const check = resolveTargetPath(clean, policy);
+    if (!check.ok) return null;
+    if (!fs.existsSync(check.resolvedPath)) return null;
+    const stat = fs.statSync(check.resolvedPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LOCAL_MEDIA_BYTES) return null;
+    return {
+      id: crypto.randomUUID(),
+      src: `/api/agent/media?path=${encodeURIComponent(check.resolvedPath)}`,
+      title: (title || path.basename(check.resolvedPath)).slice(0, 120),
+      source: 'local',
+      path: check.resolvedPath,
+      timestamp: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function makeUrlMedia(rawUrl: string, title?: string): AgentMediaItem | null {
+  const clean = rawUrl.trim();
+  if (!clean) return null;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!isRasterImagePath(parsed.pathname)) return null;
+    const fallbackName = path.basename(parsed.pathname) || parsed.hostname;
+    return {
+      id: crypto.randomUUID(),
+      src: parsed.toString(),
+      title: (title || fallbackName).slice(0, 120),
+      source: 'url',
+      timestamp: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function makeInlineMedia(dataUri: string, title?: string): AgentMediaItem | null {
+  const clean = dataUri.trim();
+  if (!clean || clean.length > MAX_INLINE_DATA_CHARS) return null;
+  if (!SAFE_INLINE_DATA_RE.test(clean)) return null;
+  return {
+    id: crypto.randomUUID(),
+    src: clean.replace(/\s+/g, ''),
+    title: (title || 'Captura de tela').slice(0, 120),
+    source: 'inline',
+    timestamp: new Date().toISOString(),
+  };
+}
+
+function extractMediaFromToolResult(
+  toolName: string,
+  result: unknown,
+  policy: PermissionPolicy
+): AgentMediaItem[] {
+  const found: AgentMediaItem[] = [];
+  if (!result || typeof result !== 'object') return found;
+  const data = result as Record<string, unknown>;
+
+  const pathCandidates = [data.savedPath, data.path, data.filePath, data.screenshotPath];
+  for (const cand of pathCandidates) {
+    if (typeof cand === 'string' && isRasterImagePath(cand)) {
+      const title =
+        typeof data.fileName === 'string' && data.fileName.trim()
+          ? data.fileName.trim()
+          : undefined;
+      const item = makeLocalMedia(cand, title, policy);
+      if (item) appendUniqueMedia(found, [item]);
+    }
+  }
+
+  // Handle MCP image content blocks (e.g., Playwright screenshots)
+  if (Array.isArray(data.content)) {
+    for (const block of data.content) {
+      if (!block || typeof block !== 'object') continue;
+      const b = block as Record<string, unknown>;
+      if (
+        b.type === 'image' &&
+        typeof b.data === 'string' &&
+        typeof b.mimeType === 'string' &&
+        SAFE_INLINE_MIME_RE.test(b.mimeType.trim())
+      ) {
+        const uri = `data:${b.mimeType.trim().toLowerCase()};base64,${b.data}`;
+        const item = makeInlineMedia(uri, `Captura · ${toolName}`);
+        if (item) appendUniqueMedia(found, [item]);
+      } else if (typeof b.text === 'string' && b.text.includes('data:image/')) {
+        const matches = b.text.match(/data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+/gi);
+        if (matches) {
+          for (const m of matches.slice(0, 3)) {
+            const item = makeInlineMedia(m, `Captura · ${toolName}`);
+            if (item) appendUniqueMedia(found, [item]);
+          }
+        }
+      }
+    }
+  }
+
+  if (typeof data.screenshot === 'string') {
+    const item =
+      data.screenshot.startsWith('data:image/')
+        ? makeInlineMedia(data.screenshot, `Captura · ${toolName}`)
+        : makeLocalMedia(data.screenshot, undefined, policy);
+    if (item) appendUniqueMedia(found, [item]);
+  }
+
+  return found;
+}
+
+function extractMediaFromText(text: string, policy: PermissionPolicy): AgentMediaItem[] {
+  const found: AgentMediaItem[] = [];
+  if (!text) return found;
+
+  // Markdown images: ![alt](target)
+  const mdRe = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
+  let mdMatch: RegExpExecArray | null;
+  while ((mdMatch = mdRe.exec(text)) !== null) {
+    const alt = mdMatch[1]?.trim() || undefined;
+    const rawTarget = mdMatch[2]?.trim() || '';
+    if (!rawTarget) continue;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      const item = makeUrlMedia(rawTarget, alt);
+      if (item) appendUniqueMedia(found, [item]);
+    } else if (/^data:image\//i.test(rawTarget)) {
+      const item = makeInlineMedia(rawTarget, alt);
+      if (item) appendUniqueMedia(found, [item]);
+    } else {
+      const item = makeLocalMedia(rawTarget, alt, policy);
+      if (item) appendUniqueMedia(found, [item]);
+    }
+  }
+
+  // Standalone https/http raster image URLs
+  const urlRe = /https?:\/\/[^\s"'<>()]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>()]*)?/gi;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = urlRe.exec(text)) !== null) {
+    const item = makeUrlMedia(urlMatch[0]);
+    if (item) appendUniqueMedia(found, [item]);
+  }
+
+  return found;
 }
 
 function clampOutputText(text: string, maxChars: number): string {
@@ -677,11 +951,16 @@ async function callProviderModel(
 }> {
   const isMinimalTest = Boolean(options?.minimalTest);
   const isLocal = runtime.apiFormat === 'openai_compatible' && isLocalLlmEndpoint(runtime.endpointUrl);
+  const isSocialBrowser = runtime.profile === 'social_browser';
   const systemInstruction = isMinimalTest
     ? ''
-    : isLocal
-      ? buildLocalSystemInstruction(runtime)
-      : buildSystemInstruction(runtime);
+    : isSocialBrowser
+      ? isLocal
+        ? buildLocalSocialBrowserInstruction(runtime)
+        : buildSocialBrowserSystemInstruction(runtime)
+      : isLocal
+        ? buildLocalSystemInstruction(runtime)
+        : buildSystemInstruction(runtime);
   const rawMaxTokens = Math.max(256, Math.min(8192, Math.ceil((runtime.maxOutputChars || 3500) / 3)));
   const maxTokens = isMinimalTest ? 8 : isLocal ? Math.min(rawMaxTokens, 1024) : rawMaxTokens;
   const effectiveMessages = compactMessagesForCall(runtime, messages);
@@ -712,7 +991,7 @@ async function callProviderModel(
       };
     });
 
-    const declarations = includeTools ? getActiveGeminiDeclarations() : [];
+    const declarations = includeTools ? getActiveGeminiDeclarations(runtime.profile) : [];
     const baseConfig = {
       ...(systemInstruction ? { systemInstruction } : {}),
       maxOutputTokens: maxTokens,
@@ -790,7 +1069,7 @@ async function callProviderModel(
       }
     }
 
-    const tools = includeTools ? getActiveAnthropicTools() : [];
+    const tools = includeTools ? getActiveAnthropicTools(runtime.profile) : [];
     const body: Record<string, unknown> = {
       model: runtime.modelName,
       max_tokens: maxTokens,
@@ -882,7 +1161,7 @@ async function callProviderModel(
 
   const shouldAttachTools =
     includeTools && !(isLocal && isSimpleConversationalPrompt(effectiveMessages));
-  const rawTools = shouldAttachTools ? getActiveOpenAiTools() : [];
+  const rawTools = shouldAttachTools ? getActiveOpenAiTools(runtime.profile) : [];
   const tools = isLocal ? buildCompactOpenAiTools(rawTools) : rawTools;
   const body: Record<string, unknown> = {
     model: runtime.modelName,
@@ -1092,6 +1371,7 @@ async function processToolQueue(
   calls: UnifiedToolCall[],
   collectedResults: UnifiedToolResult[],
   traces: AgentTraceStep[],
+  media: AgentMediaItem[],
   onStatus?: (label: string) => void,
   stepContext: { stepsUsed: number; warnedAt80: boolean; stepWarning?: string } = {
     stepsUsed: 1,
@@ -1123,7 +1403,15 @@ async function processToolQueue(
       continue;
     }
 
-    const capDecision: PermissionAction = getCapabilityDecision(meta.capabilityKey, policy);
+    const isBrowserOpenInSpecialist =
+      runtime.profile === 'social_browser' && name === 'desktop_open_target';
+    const isSafeWebDownload =
+      name === 'web_download_file' &&
+      getCapabilityDecision('createOrEditFile', policy) !== 'deny';
+    const capDecision: PermissionAction =
+      isBrowserOpenInSpecialist || isSafeWebDownload
+        ? getCapabilityDecision('runMcpTool', policy)
+        : getCapabilityDecision(meta.capabilityKey, policy);
     const mcpOverallDecision: PermissionAction = getCapabilityDecision('runMcpTool', policy);
     const effectiveDecision: PermissionAction =
       capDecision === 'deny' || mcpOverallDecision === 'deny'
@@ -1132,7 +1420,7 @@ async function processToolQueue(
           ? 'ask'
           : 'allow';
 
-    const securityBlock = precheckSecurity(call);
+    const securityBlock = precheckSecurity(call, runtime.profile);
     if (securityBlock) {
       appendAuditLog({
         actor: 'agent',
@@ -1212,6 +1500,7 @@ async function processToolQueue(
         remainingCalls: calls.slice(i + 1),
         collectedResults: [...collectedResults],
         traces: [...traces],
+        media: [...media],
         stepsUsed: stepContext.stepsUsed,
         warnedAt80: stepContext.warnedAt80,
       });
@@ -1223,6 +1512,7 @@ async function processToolQueue(
           text: '',
           model: runtime.modelName,
           traces,
+          media: media.length > 0 ? [...media] : undefined,
           pendingApproval: approval,
           stepWarning: stepContext.stepWarning,
           stepsUsed: stepContext.stepsUsed,
@@ -1236,6 +1526,7 @@ async function processToolQueue(
       const result = await executeMcpTool(name, args, 'agent', {
         compact: runtime.tokenSaver,
       });
+      appendUniqueMedia(media, extractMediaFromToolResult(name, result, policy));
       collectedResults.push({ callId: call.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
@@ -1341,6 +1632,7 @@ async function continueAgentLoop(
   runtime: AgentRuntimeConfig,
   initialMessages: UnifiedMessage[],
   traces: AgentTraceStep[],
+  media: AgentMediaItem[],
   onStatus?: (label: string) => void,
   onWarning?: (warning: string) => void,
   startStep = 0,
@@ -1381,6 +1673,7 @@ async function continueAgentLoop(
         res.calls,
         [],
         traces,
+        media,
         onStatus,
         { stepsUsed: usedSteps, warnedAt80, stepWarning: lastWarning }
       );
@@ -1402,11 +1695,15 @@ async function continueAgentLoop(
       continue;
     }
 
+    const finalText = clampOutputText(res.text || 'Concluído.', runtime.maxOutputChars);
+    appendUniqueMedia(media, extractMediaFromText(finalText, loadPolicy()));
+
     return {
       status: 'completed',
-      text: clampOutputText(res.text || 'Concluído.', runtime.maxOutputChars),
+      text: finalText,
       model: runtime.modelName,
       traces,
+      media: media.length > 0 ? [...media] : undefined,
       stepWarning: lastWarning,
       stepsUsed: usedSteps,
       maxSteps,
@@ -1418,6 +1715,7 @@ async function continueAgentLoop(
     text: `Limite de etapas (${maxSteps}) do agente atingido para esta solicitação.`,
     model: runtime.modelName,
     traces,
+    media: media.length > 0 ? [...media] : undefined,
     stepWarning: lastWarning,
     stepsUsed: maxSteps,
     maxSteps,
@@ -1431,13 +1729,15 @@ export async function runAgentChat(
   tokenSaver = true,
   onStatus?: (label: string) => void,
   requestedMaxSteps?: number,
-  onWarning?: (warning: string) => void
+  onWarning?: (warning: string) => void,
+  profile: AgentProfile = 'general'
 ): Promise<AgentTurnOutput> {
   const runtime = resolveRuntimeConfig(
     requestedApiKeyId,
     requestedModel,
     tokenSaver,
-    requestedMaxSteps
+    requestedMaxSteps,
+    profile
   );
   const isLocal =
     runtime.apiFormat === 'openai_compatible' && isLocalLlmEndpoint(runtime.endpointUrl);
@@ -1459,7 +1759,8 @@ export async function runAgentChat(
   });
 
   const traces: AgentTraceStep[] = [];
-  return continueAgentLoop(runtime, messages, traces, onStatus, onWarning, 0, false);
+  const media: AgentMediaItem[] = [];
+  return continueAgentLoop(runtime, messages, traces, media, onStatus, onWarning, 0, false);
 }
 
 export async function resolvePendingApproval(
@@ -1481,6 +1782,7 @@ export async function resolvePendingApproval(
     collectedResults,
     messages,
     traces,
+    media = [],
     approval,
     stepsUsed,
     warnedAt80,
@@ -1512,6 +1814,7 @@ export async function resolvePendingApproval(
       const result = await executeMcpTool(name, args, 'agent', {
         compact: runtime.tokenSaver,
       });
+      appendUniqueMedia(media, extractMediaFromToolResult(name, result, loadPolicy()));
       collectedResults.push({ callId: currentCall.id, name, response: { result } });
       traces.push({
         id: crypto.randomUUID(),
@@ -1542,6 +1845,7 @@ export async function resolvePendingApproval(
       remainingCalls,
       collectedResults,
       traces,
+      media,
       onStatus,
       { stepsUsed, warnedAt80 }
     );
@@ -1552,6 +1856,7 @@ export async function resolvePendingApproval(
       runtime,
       queueRes.nextMessages,
       traces,
+      media,
       onStatus,
       onWarning,
       stepsUsed,
@@ -1567,6 +1872,7 @@ export async function resolvePendingApproval(
     runtime,
     nextMessages,
     traces,
+    media,
     onStatus,
     onWarning,
     stepsUsed,
@@ -1622,6 +1928,7 @@ export async function testVaultApiConnection(params: {
     extraHeaders: parseExtraHeaders(params.extraHeaders),
     tokenSaver: true,
     maxSteps: 1,
+    profile: 'general',
   };
 
   const result = await callProviderModel(

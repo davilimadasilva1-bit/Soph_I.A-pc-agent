@@ -7,10 +7,22 @@ export interface HouseColliderBox {
   maxZ: number;
 }
 
+export interface StudioPanelSlot {
+  index: number;
+  screenMesh: THREE.Mesh;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D | null;
+  texture: THREE.CanvasTexture;
+  accentLedMesh: THREE.Mesh;
+  lastRenderedSrc: string;
+  loadToken: number;
+}
+
 export interface HouseLayoutData {
   group: THREE.Group;
   colliders: HouseColliderBox[];
   sampleFloorY: (worldX: number, worldZ: number) => number;
+  studioPanels: StudioPanelSlot[];
   footprint: {
     minX: number;
     maxX: number;
@@ -547,16 +559,8 @@ export function createProceduralHouse(opts: {
     true
   );
 
-  buildZWall(
-    -13.0,
-    -9.0,
-    7.0,
-    [
-      { start: -7.0, end: -2.2, kind: 'window' },
-      { start: 0.4, end: 5.2, kind: 'window' },
-    ],
-    true
-  );
+  // West Studio wall: fully solid backing for the enlarged floor-to-ceiling 6-panel cinema video wall
+  buildZWall(-13.0, -9.0, 7.0, [], true);
 
   buildZWall(
     13.0,
@@ -767,6 +771,156 @@ export function createProceduralHouse(opts: {
     addBox(2.4, 0.05, 0.95, 0, 0.025, 14.1 + i * 1.35, stoneMat, { shadowCast: false });
   }
 
+  // 9.5 Dedicated In-Game Studio Room (West Wing) with 6 Interactive Wall-Mounted Display Panels
+  const studioPanels: StudioPanelSlot[] = [];
+  const studioBackMat = new THREE.MeshStandardMaterial({
+    color: '#1b2029',
+    roughness: 0.86,
+    metalness: 0.08,
+  });
+  const studioSlatMat = new THREE.MeshStandardMaterial({
+    color: '#5a3d26',
+    roughness: 0.68,
+    metalness: 0.04,
+  });
+  const studioMatFloorMat = new THREE.MeshStandardMaterial({
+    color: '#282f3a',
+    roughness: 0.82,
+    metalness: 0.06,
+  });
+  const studioBezelMat = new THREE.MeshStandardMaterial({
+    color: '#11151d',
+    roughness: 0.32,
+    metalness: 0.72,
+  });
+  const studioLedCoveMat = new THREE.MeshStandardMaterial({
+    color: '#7dd3fc',
+    emissive: '#38bdf8',
+    emissiveIntensity: 0.85,
+    roughness: 0.25,
+    metalness: 0.0,
+  });
+
+  // Flush matte studio floor zone directly in front of the 6-screen cinema wall
+  addBox(6.6, 0.015, 13.0, -9.45, FLOOR_Y + 0.038, -1.0, studioMatFloorMat, {
+    shadowCast: false,
+  });
+
+  // Solid acoustic feature wall backing the 6 giant panels (flush against West wall X = -12.83)
+  addBox(0.12, 4.18, 11.9, -12.77, FLOOR_Y + 2.13, -1.0, studioBackMat, {
+    shadowCast: false,
+  });
+  // Horizontal dark bronze cove trim + soft backlit LED accents top and bottom
+  addBox(0.16, 0.08, 12.0, -12.75, FLOOR_Y + 4.24, -1.0, studioBezelMat, { shadowCast: false });
+  addBox(0.16, 0.08, 12.0, -12.75, FLOOR_Y + 0.08, -1.0, studioBezelMat, { shadowCast: false });
+  addBox(0.05, 0.035, 11.6, -12.69, FLOOR_Y + 4.17, -1.0, studioLedCoveMat, { shadowCast: false });
+  addBox(0.05, 0.035, 11.6, -12.69, FLOOR_Y + 0.14, -1.0, studioLedCoveMat, { shadowCast: false });
+
+  // Vertical warm walnut acoustic slats flanking both sides of the video wall
+  for (let i = 0; i < 4; i += 1) {
+    addBox(0.08, 4.06, 0.09, -12.72, FLOOR_Y + 2.13, 4.8 - i * 0.16, studioSlatMat, {
+      shadowCast: false,
+    });
+    addBox(0.08, 4.06, 0.09, -12.72, FLOOR_Y + 2.13, -6.8 + i * 0.16, studioSlatMat, {
+      shadowCast: false,
+    });
+  }
+
+  // Overhead studio track-light bar + 3 angled cylindrical spotlight cans pointing at the wall
+  addBox(0.1, 0.08, 10.6, -10.55, WALL_TOP - 0.24, -1.0, studioBezelMat, { shadowCast: false });
+  for (const sz of [2.54, -1.0, -4.54]) {
+    const can = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.1, 0.13, 0.28, 12),
+      studioBezelMat
+    );
+    can.position.set(-10.55, WALL_TOP - 0.4, sz);
+    can.rotation.z = -Math.PI * 0.28; // tilted toward West studio wall (-X)
+    can.castShadow = false;
+    group.add(can);
+
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.085, 12), lampGlowMat);
+    lens.position.set(-10.65, WALL_TOP - 0.48, sz);
+    lens.rotation.y = -Math.PI / 2;
+    lens.rotation.z = -Math.PI * 0.28;
+    group.add(lens);
+  }
+
+  // 6 large cinema-scale 16:9 wall-mounted studio display panels (2 rows × 3 columns, facing +X)
+  // Ordered left-to-right from viewer's perspective inside the room (+Z -> -Z), top row then bottom row
+  const panelPositions: Array<{ y: number; z: number }> = [
+    { y: FLOOR_Y + 3.23, z: 2.54 },  // 01 top-left
+    { y: FLOOR_Y + 3.23, z: -1.0 },  // 02 top-center
+    { y: FLOOR_Y + 3.23, z: -4.54 }, // 03 top-right
+    { y: FLOOR_Y + 1.13, z: 2.54 },  // 04 bottom-left
+    { y: FLOOR_Y + 1.13, z: -1.0 },  // 05 bottom-center
+    { y: FLOOR_Y + 1.13, z: -4.54 }, // 06 bottom-right
+  ];
+
+  const SCREEN_W = 3.20;
+  const SCREEN_H = 1.80;
+
+  panelPositions.forEach((pos, idx) => {
+    // Outer metallic frame bezel
+    addBox(0.07, SCREEN_H + 0.14, SCREEN_W + 0.14, -12.69, pos.y, pos.z, studioBezelMat, {
+      shadowCast: false,
+    });
+
+    // Subtle status LED strip along bottom edge of each screen frame
+    const ledMat = new THREE.MeshStandardMaterial({
+      color: '#475569',
+      emissive: '#1e293b',
+      emissiveIntensity: 0.45,
+      roughness: 0.3,
+      metalness: 0.1,
+    });
+    const accentLedMesh = addBox(0.04, 0.028, 0.72, -12.645, pos.y - SCREEN_H / 2 - 0.048, pos.z, ledMat, {
+      shadowCast: false,
+      shadowReceive: false,
+    });
+
+    // High-resolution 1024x576 CanvasTexture for razor-sharp in-game screenshots/images
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 576;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      drawStudioStandbyCanvas(ctx, 1024, 576, idx + 1);
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+    texture.anisotropy = maxAnisotropy;
+
+    const screenMat = new THREE.MeshStandardMaterial({
+      map: texture,
+      emissive: '#ffffff',
+      emissiveMap: texture,
+      emissiveIntensity: 0.48,
+      roughness: 0.22,
+      metalness: 0.05,
+    });
+
+    const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(SCREEN_W, SCREEN_H), screenMat);
+    screenMesh.position.set(-12.648, pos.y, pos.z);
+    screenMesh.rotation.y = Math.PI / 2; // Front normal faces +X; left-to-right reads correctly from inside the room!
+    screenMesh.userData = { kind: 'studioPanel', panelIndex: idx };
+    group.add(screenMesh);
+
+    studioPanels.push({
+      index: idx,
+      screenMesh,
+      canvas,
+      ctx,
+      texture,
+      accentLedMesh,
+      lastRenderedSrc: '',
+      loadToken: 0,
+    });
+  });
+
   // 10. Exact Analytical Floor & Stair Height Sampler
   const sampleFloorY = (worldX: number, worldZ: number): number => {
     const lx = worldX - position.x;
@@ -797,6 +951,7 @@ export function createProceduralHouse(opts: {
     group,
     colliders,
     sampleFloorY,
+    studioPanels,
     footprint: {
       minX: position.x - 13.4,
       maxX: position.x + 13.4,
@@ -804,6 +959,59 @@ export function createProceduralHouse(opts: {
       maxZ: position.z + 13.6,
     },
   };
+}
+
+export function drawStudioStandbyCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  panelNumber: number
+): void {
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#0c1320');
+  grad.addColorStop(1, '#121b2d');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle architectural grid
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  ctx.lineWidth = 1;
+  for (let gx = 48; gx < w; gx += 48) {
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, h);
+    ctx.stroke();
+  }
+  for (let gy = 48; gy < h; gy += 48) {
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(w, gy);
+    ctx.stroke();
+  }
+
+  // Corner viewfinder brackets
+  const m = 28;
+  const bl = 26;
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(m, m + bl); ctx.lineTo(m, m); ctx.lineTo(m + bl, m);
+  ctx.moveTo(w - m - bl, m); ctx.lineTo(w - m, m); ctx.lineTo(w - m, m + bl);
+  ctx.moveTo(m, h - m - bl); ctx.lineTo(m, h - m); ctx.lineTo(m + bl, h - m);
+  ctx.moveTo(w - m - bl, h - m); ctx.lineTo(w - m, h - m); ctx.lineTo(w - m, h - m - bl);
+  ctx.stroke();
+
+  // Centered panel index & discreet label
+  const numStr = String(panelNumber).padStart(2, '0');
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
+  ctx.font = '700 62px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(numStr, w / 2, h / 2 - 14);
+
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+  ctx.font = '600 18px Inter, system-ui, sans-serif';
+  ctx.fillText(`PAINEL ${numStr}`, w / 2, h / 2 + 38);
 }
 
 /**

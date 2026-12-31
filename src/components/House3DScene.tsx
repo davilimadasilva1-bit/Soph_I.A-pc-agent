@@ -17,14 +17,25 @@ import {
   ChevronUp,
   Footprints,
   LogOut,
+  Monitor,
+  ListChecks,
+  Trash2,
+  UserCheck,
 } from 'lucide-react';
-import type { ApiHealthResult, SystemStatus } from '../types';
-import { getApiPalette } from './ApiHouseOverlay';
-import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
+import type {
+  AgentActivityEntry,
+  AgentMediaItem,
+  ApiHealthResult,
+  CharacterEmotion,
+  SophiaMode,
+  SystemStatus,
+} from '../types';
 import {
   createProceduralHouse,
   createProceduralTree,
+  drawStudioStandbyCanvas,
   type HouseLayoutData,
+  type StudioPanelSlot,
 } from './proceduralHouse';
 import {
   instantiateGlbCharacter,
@@ -36,7 +47,7 @@ import {
 
 const ROUTINE_KEY = 'sophia_routine_enabled_v1';
 
-type CameraPresetId = 'overview' | 'cabin' | 'cemetery' | 'top';
+type CameraPresetId = 'overview' | 'cabin' | 'studio' | 'cemetery' | 'top';
 
 interface CameraPreset {
   id: CameraPresetId;
@@ -61,6 +72,12 @@ const CAMERA_PRESETS: Record<CameraPresetId, CameraPreset> = {
     label: 'Casa',
     pos: [-2.0, 11.5, 26.5],
     target: [HOUSE_POS.x, 2.8, HOUSE_POS.z + 1.0],
+  },
+  studio: {
+    id: 'studio',
+    label: 'Studio',
+    pos: [HOUSE_POS.x - 5.82, 2.63, HOUSE_POS.z - 1.0],
+    target: [HOUSE_POS.x - 12.65, 2.6, HOUSE_POS.z - 1.0],
   },
   cemetery: {
     id: 'cemetery',
@@ -192,10 +209,164 @@ let persistedPrimaryAgent: PersistedAgent3D = {
   turnRate: 0,
 };
 
+function isSafeImageSrc(src: string): boolean {
+  const clean = (src || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('/api/agent/media?')) return true;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(clean)) return true;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function setStudioLedState(slot: StudioPanelSlot, active: boolean): void {
+  const mat = slot.accentLedMesh.material as THREE.MeshStandardMaterial | undefined;
+  if (!mat) return;
+  if (active) {
+    mat.color.set('#7dd3fc');
+    mat.emissive.set('#38bdf8');
+    mat.emissiveIntensity = 1.0;
+  } else {
+    mat.color.set('#475569');
+    mat.emissive.set('#1e293b');
+    mat.emissiveIntensity = 0.45;
+  }
+}
+
+function drawStudioLoadingCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  panelNumber: number,
+  title: string
+): void {
+  ctx.fillStyle = '#0a0f18';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(18, 18, w - 36, h - 36);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#7dd3fc';
+  ctx.font = '700 22px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(`PAINEL ${String(panelNumber).padStart(2, '0')}`, w / 2, h / 2 - 22);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 18px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(truncateLabel(title || 'Carregando imagem…', 38), w / 2, h / 2 + 16);
+}
+
+function drawStudioImageCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  img: HTMLImageElement,
+  panelNumber: number,
+  title: string
+): void {
+  ctx.fillStyle = '#090d14';
+  ctx.fillRect(0, 0, w, h);
+
+  const captionH = 44;
+  const availH = h - captionH;
+  const imgW = img.naturalWidth || w;
+  const imgH = img.naturalHeight || availH;
+  const scale = Math.min(w / imgW, availH / imgH);
+  const drawW = imgW * scale;
+  const drawH = imgH * scale;
+  const drawX = (w - drawW) / 2;
+  const drawY = (availH - drawH) / 2;
+
+  ctx.drawImage(img, drawX, drawY, drawW, drawH);
+
+  // Subtle dark footer caption bar + panel index badge
+  ctx.fillStyle = 'rgba(8, 12, 20, 0.92)';
+  ctx.fillRect(0, h - captionH, w, captionH);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+  ctx.fillRect(0, h - captionH, w, 2);
+
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+  ctx.beginPath();
+  ctx.roundRect(14, h - captionH + 9, 44, 26, 5);
+  ctx.fill();
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7dd3fc';
+  ctx.font = '700 15px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(String(panelNumber).padStart(2, '0'), 36, h - captionH / 2 + 1);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '600 18px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(truncateLabel(title || 'Visualização', 46), 72, h - captionH / 2 + 1);
+}
+
+function drawStudioFallbackCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  panelNumber: number,
+  item: AgentMediaItem
+): void {
+  ctx.fillStyle = '#0b1019';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(20, 20, w - 40, h - 40);
+
+  let hostLabel = 'Imagem indisponível';
+  try {
+    if (/^https?:\/\//i.test(item.src)) {
+      hostLabel = `Bloqueada por CORS · ${new URL(item.src).hostname}`;
+    }
+  } catch {
+    hostLabel = 'Falha ao carregar imagem';
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 20px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(`PAINEL ${String(panelNumber).padStart(2, '0')}`, w / 2, h / 2 - 42);
+
+  ctx.fillStyle = '#f1f5f9';
+  ctx.font = '600 22px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(truncateLabel(item.title || 'Visualização', 34), w / 2, h / 2 + 2);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 16px system-ui, -apple-system, Segoe UI, sans-serif';
+  ctx.fillText(hostLabel, w / 2, h / 2 + 40);
+}
+
+function normalizeMatchText(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9_.\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface AgentEmotionCommand {
+  apiId?: string | null;
+  emotion: CharacterEmotion;
+  durationMs?: number;
+  token: number;
+}
+
+export interface CalledAgentCommand {
+  query: string;
+  token: number;
+}
+
 interface InteractiveHouse3DProps {
   onOpenChat: () => void;
-  onNotebookClick?: (room: NotebookRoomTarget) => void;
-  chatRoomTarget?: NotebookRoomTarget | null;
   sophiaMode?: SophiaMode;
   sophiaStatusText?: string;
   compact?: boolean;
@@ -205,19 +376,23 @@ interface InteractiveHouse3DProps {
   apiHealthTesting?: boolean;
   onRetestApis?: () => void;
   primaryKey?: SystemStatus['primaryKey'];
+  visualMode?: boolean;
+  agentEmotion?: AgentEmotionCommand | null;
+  calledAgent?: CalledAgentCommand | null;
+  agentMedia?: AgentMediaItem[];
+  onClearMedia?: () => void;
+  activityLog?: AgentActivityEntry[];
+  onClearActivityLog?: () => void;
+  onCallAgent?: (name: string) => void;
 }
 
 interface CharacterRig {
   group: THREE.Group;
-  bodyPivot: THREE.Group;
   glbInstance: GlbCharacterInstance | null;
   modelUrl: string;
   seed: number;
+  shouldShow: boolean;
   disposed: boolean;
-  leftLeg: THREE.Group;
-  rightLeg: THREE.Group;
-  leftArm: THREE.Group;
-  rightArm: THREE.Group;
   ring: THREE.Mesh;
   badgeSprite: THREE.Sprite;
   badgeCanvas: HTMLCanvasElement;
@@ -225,6 +400,26 @@ interface CharacterRig {
   lastBadgeText: string;
   hitbox: THREE.Mesh;
   accentHex: string;
+}
+
+const API_ACCENT_COLORS = [
+  '#34d399',
+  '#a78bfa',
+  '#fbbf24',
+  '#fb7185',
+  '#22d3ee',
+  '#fb923c',
+  '#818cf8',
+  '#2dd4bf',
+] as const;
+
+function getApiAccent(id: string, fallbackIndex: number): string {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i += 1) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return API_ACCENT_COLORS[(Math.abs(h) + fallbackIndex) % API_ACCENT_COLORS.length];
 }
 
 interface CrossRig {
@@ -323,10 +518,6 @@ function createCharacterRig(opts: {
   id: string;
   modelUrl: string;
   seed: number;
-  shirtHex: string;
-  pantsHex: string;
-  hairHex: string;
-  skinHex: string;
   accentHex: string;
   scale: number;
   title: string;
@@ -334,41 +525,8 @@ function createCharacterRig(opts: {
   castShadow: boolean;
 }): CharacterRig {
   const group = new THREE.Group();
-  const bodyPivot = new THREE.Group();
-  group.add(bodyPivot);
-
-  const shirtMat = new THREE.MeshStandardMaterial({
-    color: opts.shirtHex,
-    roughness: 0.62,
-    metalness: 0.05,
-  });
-  const pantsMat = new THREE.MeshStandardMaterial({
-    color: opts.pantsHex,
-    roughness: 0.78,
-    metalness: 0.04,
-  });
-  const bootMat = new THREE.MeshStandardMaterial({
-    color: '#1e2430',
-    roughness: 0.7,
-    metalness: 0.08,
-  });
-  const skinMat = new THREE.MeshStandardMaterial({
-    color: opts.skinHex,
-    roughness: 0.68,
-    metalness: 0.02,
-  });
-  const hairMat = new THREE.MeshStandardMaterial({
-    color: opts.hairHex,
-    roughness: 0.85,
-    metalness: 0.03,
-  });
-  const eyeMat = new THREE.MeshBasicMaterial({ color: '#0f172a' });
-
-  const enableShadow = (mesh: THREE.Mesh) => {
-    mesh.castShadow = opts.castShadow;
-    mesh.receiveShadow = false;
-    return mesh;
-  };
+  // Stay hidden until the realistic GLB model is mounted (no polygonal flash or floating badge)
+  group.visible = false;
 
   // Contact shadow disc
   const shadowGeo = new THREE.CircleGeometry(0.58, 24);
@@ -398,78 +556,6 @@ function createCharacterRig(opts: {
   ring.visible = false;
   group.add(ring);
 
-  // Legs with hip pivots at y = 0.86
-  const makeLeg = (xOff: number) => {
-    const pivot = new THREE.Group();
-    pivot.position.set(xOff, 0.86, 0);
-    const leg = enableShadow(new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.66, 0.24), pantsMat));
-    leg.position.y = -0.34;
-    pivot.add(leg);
-    const boot = enableShadow(new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, 0.32), bootMat));
-    boot.position.set(0, -0.74, 0.04);
-    pivot.add(boot);
-    return pivot;
-  };
-  const leftLeg = makeLeg(-0.15);
-  const rightLeg = makeLeg(0.15);
-  bodyPivot.add(leftLeg, rightLeg);
-
-  // Torso jacket
-  const torso = enableShadow(new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.78, 0.36), shirtMat));
-  torso.position.y = 1.24;
-  bodyPivot.add(torso);
-
-  // Subtle jacket lapel accent
-  const lapel = new THREE.Mesh(
-    new THREE.BoxGeometry(0.18, 0.56, 0.03),
-    new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.6 })
-  );
-  lapel.position.set(0, 1.28, 0.18);
-  bodyPivot.add(lapel);
-
-  // Arms with shoulder pivots
-  const makeArm = (xOff: number) => {
-    const pivot = new THREE.Group();
-    pivot.position.set(xOff, 1.54, 0);
-    const sleeve = enableShadow(new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.54, 0.2), shirtMat));
-    sleeve.position.y = -0.24;
-    pivot.add(sleeve);
-    const hand = enableShadow(new THREE.Mesh(new THREE.SphereGeometry(0.095, 10, 10), skinMat));
-    hand.position.y = -0.56;
-    pivot.add(hand);
-    return pivot;
-  };
-  const leftArm = makeArm(-0.42);
-  const rightArm = makeArm(0.42);
-  bodyPivot.add(leftArm, rightArm);
-
-  // Head
-  const head = enableShadow(new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 14), skinMat));
-  head.position.y = 1.98;
-  bodyPivot.add(head);
-
-  // Hair cap + ponytail
-  const hairCap = enableShadow(
-    new THREE.Mesh(
-      new THREE.SphereGeometry(0.34, 14, 12, 0, Math.PI * 2, 0, Math.PI * 0.6),
-      hairMat
-    )
-  );
-  hairCap.position.set(0, 2.02, -0.02);
-  bodyPivot.add(hairCap);
-
-  const ponytail = enableShadow(new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.36, 0.16), hairMat));
-  ponytail.position.set(0, 1.88, -0.32);
-  ponytail.rotation.x = 0.28;
-  bodyPivot.add(ponytail);
-
-  // Eyes facing +Z
-  const leftEye = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), eyeMat);
-  leftEye.position.set(-0.105, 1.99, 0.29);
-  const rightEye = leftEye.clone();
-  rightEye.position.x = 0.105;
-  bodyPivot.add(leftEye, rightEye);
-
   // Floating nameplate badge
   const { sprite: badgeSprite, canvas: badgeCanvas, texture: badgeTexture } = createTextSprite(
     opts.title,
@@ -479,7 +565,7 @@ function createCharacterRig(opts: {
     2.9,
     0.72
   );
-  badgeSprite.position.y = 2.95;
+  badgeSprite.position.y = 2.58;
   group.add(badgeSprite);
 
   // Invisible raycast hitbox
@@ -498,15 +584,11 @@ function createCharacterRig(opts: {
 
   const rig: CharacterRig = {
     group,
-    bodyPivot,
     glbInstance: null,
     modelUrl: opts.modelUrl,
     seed: opts.seed,
+    shouldShow: true,
     disposed: false,
-    leftLeg,
-    rightLeg,
-    leftArm,
-    rightArm,
     ring,
     badgeSprite,
     badgeCanvas,
@@ -516,7 +598,7 @@ function createCharacterRig(opts: {
     accentHex: opts.accentHex,
   };
 
-  // Load realistic Ready Player Me GLB model (cached across Casa <-> Chat switches)
+  // Load realistic Ready Player Me GLB model (persistent Cache API + memory cache)
   loadCharacterGltf(opts.modelUrl)
     .then((gltf) => {
       if (rig.disposed) return;
@@ -524,12 +606,12 @@ function createCharacterRig(opts: {
       inst.wrapper.userData.isCachedGlb = true;
       poseGlbCharacter(inst, false, 0, performance.now(), false, opts.seed);
       rig.glbInstance = inst;
-      rig.bodyPivot.visible = false;
       rig.group.add(inst.wrapper);
       rig.badgeSprite.position.y = inst.topY + 0.56;
+      rig.group.visible = rig.shouldShow;
     })
     .catch((err) => {
-      console.warn('Falha ao carregar personagem GLB, mantendo fallback:', opts.modelUrl, err);
+      console.warn('Falha ao carregar personagem GLB:', opts.modelUrl, err);
     });
 
   return rig;
@@ -792,6 +874,13 @@ export function House3DScene({
   apiHealthTesting = false,
   onRetestApis,
   primaryKey = null,
+  visualMode = false,
+  agentEmotion = null,
+  calledAgent = null,
+  agentMedia = [],
+  activityLog = [],
+  onClearActivityLog,
+  onCallAgent,
 }: InteractiveHouse3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [routineEnabled, setRoutineEnabled] = useState<boolean>(() => {
@@ -808,6 +897,46 @@ export function House3DScene({
   const [hoveredApi, setHoveredApi] = useState<ApiHealthResult | null>(null);
   const [selectedApi, setSelectedApi] = useState<ApiHealthResult | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [lightboxItem, setLightboxItem] = useState<AgentMediaItem | null>(null);
+  const [logPanelOpen, setLogPanelOpen] = useState<boolean>(false);
+  const [summonToast, setSummonToast] = useState<string | null>(null);
+  const lastMediaCountRef = useRef<number>(agentMedia.length);
+
+  const safeMedia = useMemo(
+    () => agentMedia.filter((m) => isSafeImageSrc(m.src)),
+    [agentMedia]
+  );
+  const safeMediaRef = useRef<AgentMediaItem[]>(safeMedia);
+  safeMediaRef.current = safeMedia;
+  const syncStudioPanelsRef = useRef<((items: AgentMediaItem[]) => void) | null>(null);
+  const studioPanelMediaRef = useRef<Array<AgentMediaItem | null>>([
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+  ]);
+
+  // Project prints/images onto the 6 in-game Studio wall panels & notify subtly
+  useEffect(() => {
+    syncStudioPanelsRef.current?.(safeMedia);
+    if (visualMode && safeMedia.length > lastMediaCountRef.current) {
+      const added = safeMedia.length - lastMediaCountRef.current;
+      setSummonToast(
+        added > 1
+          ? `${added} imagens exibidas nos painéis do Studio`
+          : 'Imagem exibida no Painel 01 do Studio'
+      );
+    }
+    lastMediaCountRef.current = safeMedia.length;
+  }, [visualMode, safeMedia]);
+
+  useEffect(() => {
+    if (!summonToast) return;
+    const t = setTimeout(() => setSummonToast(null), 3200);
+    return () => clearTimeout(t);
+  }, [summonToast]);
 
   // Derived API states — identical semantics to InteractiveHouseView
   const primaryHealth = useMemo(
@@ -842,11 +971,14 @@ export function House3DScene({
 
   const activeApiCard = selectedApi || hoveredApi;
 
+  const primaryKeyName = primaryKey?.keyName?.trim() || '';
+
   // Refs synced cleanly into the WebGL animation loop without recreating the renderer
   const stateRef = useRef({
     sophiaMode,
     routineEnabled,
     primaryDisplayName,
+    primaryKeyName,
     primaryDisplayLabel,
     primaryIsOffline,
     primaryHealth,
@@ -856,11 +988,14 @@ export function House3DScene({
     selectedApiId: selectedApi?.id || null,
     compact,
     firstPerson,
+    visualMode,
+    activePreset,
   });
   stateRef.current = {
     sophiaMode,
     routineEnabled,
     primaryDisplayName,
+    primaryKeyName,
     primaryDisplayLabel,
     primaryIsOffline,
     primaryHealth,
@@ -870,6 +1005,8 @@ export function House3DScene({
     selectedApiId: selectedApi?.id || null,
     compact,
     firstPerson,
+    visualMode,
+    activePreset,
   };
 
   const apiByIdRef = useRef<Map<string, ApiHealthResult>>(new Map());
@@ -892,10 +1029,38 @@ export function House3DScene({
   });
 
   const syncEntitiesRef = useRef<(() => void) | null>(null);
+  const summonAgentRef = useRef<((query: string) => string | null) | null>(null);
+  const emotionOverrideRef = useRef<{
+    targetId: string; // '__primary__' or apiId or '*'
+    emotion: CharacterEmotion;
+    untilMs: number;
+  } | null>(null);
+  const lastEmotionTokenRef = useRef<number>(0);
+  const lastCalledTokenRef = useRef<number>(0);
   const fpControlRef = useRef<{
     enter: () => void;
     exit: (presetId?: CameraPresetId) => void;
   } | null>(null);
+
+  useEffect(() => {
+    if (!agentEmotion || agentEmotion.token === lastEmotionTokenRef.current) return;
+    lastEmotionTokenRef.current = agentEmotion.token;
+    const duration = agentEmotion.durationMs ?? 5200;
+    emotionOverrideRef.current = {
+      targetId: agentEmotion.apiId || '__primary__',
+      emotion: agentEmotion.emotion,
+      untilMs: performance.now() + duration,
+    };
+  }, [agentEmotion]);
+
+  useEffect(() => {
+    if (!calledAgent || calledAgent.token === lastCalledTokenRef.current) return;
+    lastCalledTokenRef.current = calledAgent.token;
+    const matched = summonAgentRef.current?.(calledAgent.query);
+    if (matched) {
+      setSummonToast(`${matched} está vindo até você`);
+    }
+  }, [calledAgent]);
 
   useEffect(() => {
     try {
@@ -1055,8 +1220,8 @@ export function House3DScene({
     controls.target.set(...initialCam.target);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.075;
-    controls.maxPolarAngle = Math.PI * 0.485;
-    controls.minDistance = 7;
+    controls.maxPolarAngle = Math.PI * 0.52;
+    controls.minDistance = 2.0;
     controls.maxDistance = 110;
     controls.update();
 
@@ -1098,6 +1263,81 @@ export function House3DScene({
       maxAnisotropy,
     });
     houseGroup.add(houseLayout.group);
+
+    // Sync the 6 wall-mounted Studio display panels with agent prints/images
+    const updateStudioPanels = (items: AgentMediaItem[]) => {
+      const slots = houseLayout.studioPanels;
+      const mapped: Array<AgentMediaItem | null> = [null, null, null, null, null, null];
+
+      slots.forEach((slot, idx) => {
+        const item = items[idx] || null;
+        mapped[idx] = item;
+
+        if (!item) {
+          if (slot.lastRenderedSrc !== '') {
+            slot.loadToken += 1;
+            slot.lastRenderedSrc = '';
+            if (slot.ctx) {
+              drawStudioStandbyCanvas(slot.ctx, slot.canvas.width, slot.canvas.height, idx + 1);
+            }
+            slot.texture.needsUpdate = true;
+            setStudioLedState(slot, false);
+          }
+          return;
+        }
+
+        if (item.src === slot.lastRenderedSrc) return;
+        slot.loadToken += 1;
+        const myToken = slot.loadToken;
+        slot.lastRenderedSrc = item.src;
+        setStudioLedState(slot, true);
+
+        if (slot.ctx) {
+          drawStudioLoadingCanvas(
+            slot.ctx,
+            slot.canvas.width,
+            slot.canvas.height,
+            idx + 1,
+            item.title
+          );
+          slot.texture.needsUpdate = true;
+        }
+
+        const img = new Image();
+        if (/^https?:\/\//i.test(item.src)) {
+          img.crossOrigin = 'anonymous';
+        }
+        img.onload = () => {
+          if (disposed || slot.loadToken !== myToken || !slot.ctx) return;
+          drawStudioImageCanvas(
+            slot.ctx,
+            slot.canvas.width,
+            slot.canvas.height,
+            img,
+            idx + 1,
+            item.title
+          );
+          slot.texture.needsUpdate = true;
+        };
+        img.onerror = () => {
+          if (disposed || slot.loadToken !== myToken || !slot.ctx) return;
+          drawStudioFallbackCanvas(
+            slot.ctx,
+            slot.canvas.width,
+            slot.canvas.height,
+            idx + 1,
+            item
+          );
+          slot.texture.needsUpdate = true;
+        };
+        img.src = item.src;
+      });
+
+      studioPanelMediaRef.current = mapped;
+    };
+
+    syncStudioPanelsRef.current = updateStudioPanels;
+    updateStudioPanels(safeMediaRef.current);
 
     for (const tr of PERIMETER_TREES) {
       treesGroup.add(createProceduralTree(tr.x, tr.z, tr.scale, !isSoftwareGl));
@@ -1238,10 +1478,6 @@ export function House3DScene({
           id: mainId,
           modelUrl: pickCharacterModelUrl(mainId, 0, true),
           seed: 0.17,
-          shirtHex: '#2563eb',
-          pantsHex: '#1f2937',
-          hairHex: '#271e1a',
-          skinHex: '#f1c6a5',
           accentHex: '#38bdf8',
           scale: 1.08,
           title: s.primaryDisplayName,
@@ -1255,7 +1491,8 @@ export function House3DScene({
         kind: 'api',
         apiId: s.primaryHealth?.id || '__primary__',
       };
-      mainRig.group.visible = !s.primaryIsOffline;
+      mainRig.shouldShow = !s.primaryIsOffline;
+      mainRig.group.visible = mainRig.shouldShow && Boolean(mainRig.glbInstance);
       mainRig.ring.visible = Boolean(
         s.primaryHealth && s.selectedApiId === s.primaryHealth.id
       );
@@ -1314,16 +1551,11 @@ export function House3DScene({
 
         let rig = secondaryRigs.get(api.id);
         if (!rig) {
-          const pal = getApiPalette(api.id, idx);
           rig = createCharacterRig({
             id: api.id,
             modelUrl: pickCharacterModelUrl(api.id, idx, false),
             seed: (idx + 1) * 1.37,
-            shirtHex: pal.shirt,
-            pantsHex: '#1f2937',
-            hairHex: pal.hair,
-            skinHex: '#e9bda0',
-            accentHex: pal.accent,
+            accentHex: getApiAccent(api.id, idx),
             scale: 0.96,
             title: api.keyName,
             subtitle: 'online',
@@ -1332,6 +1564,8 @@ export function House3DScene({
           secondaryRigs.set(api.id, rig);
           charactersGroup.add(rig.group);
         }
+        rig.shouldShow = true;
+        rig.group.visible = Boolean(rig.glbInstance);
         rig.ring.visible = s.selectedApiId === api.id;
       });
 
@@ -1408,6 +1642,20 @@ export function House3DScene({
       const apiId = hits[0].object.userData?.apiId as string | undefined;
       if (!apiId) return null;
       return apiByIdRef.current.get(apiId) || null;
+    };
+
+    const studioPanelMeshes = houseLayout.studioPanels.map((p) => p.screenMesh);
+    const pickStudioPanel = (clientX: number, clientY: number): number | null => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(studioPanelMeshes, false);
+      if (hits.length === 0) return null;
+      const idx = hits[0].object.userData?.panelIndex;
+      if (typeof idx !== 'number') return null;
+      return studioPanelMediaRef.current[idx] ? idx : null;
     };
 
     const sampleFloorY = (x: number, z: number): number => {
@@ -1610,7 +1858,8 @@ export function House3DScene({
       if (now - lastMoveCheck < 55) return;
       lastMoveCheck = now;
       const api = pickApi(e.clientX, e.clientY);
-      renderer.domElement.style.cursor = api ? 'pointer' : 'grab';
+      const panelIdx = api ? null : pickStudioPanel(e.clientX, e.clientY);
+      renderer.domElement.style.cursor = api || panelIdx !== null ? 'pointer' : 'grab';
       setHoveredApi((prev) => (prev?.id === api?.id ? prev : api));
     };
 
@@ -1634,9 +1883,18 @@ export function House3DScene({
       const api = pickApi(e.clientX, e.clientY);
       if (api) {
         setSelectedApi((prev) => (prev?.id === api.id ? null : api));
-      } else {
-        setSelectedApi(null);
+        return;
       }
+      const panelIdx = pickStudioPanel(e.clientX, e.clientY);
+      if (panelIdx !== null) {
+        const mediaItem = studioPanelMediaRef.current[panelIdx];
+        if (mediaItem) {
+          setSelectedApi(null);
+          setLightboxItem(mediaItem);
+          return;
+        }
+      }
+      setSelectedApi(null);
     };
 
     const onPointerLeave = () => {
@@ -1659,12 +1917,12 @@ export function House3DScene({
     });
     resizeObserver.observe(container);
 
-    // Rescue helper: keep every agent strictly outside the house footprint & colliders
+    // Analytical indoor/outdoor nav grid + A* pathfinder (navigates walls, doors, stairs, fences & trees)
     const houseSafeBox = {
-      minX: houseLayout.footprint.minX - 1.1,
-      maxX: houseLayout.footprint.maxX + 1.1,
-      minZ: houseLayout.footprint.minZ - 1.1,
-      maxZ: houseLayout.footprint.maxZ + 1.1,
+      minX: houseLayout.footprint.minX - 0.6,
+      maxX: houseLayout.footprint.maxX + 0.6,
+      minZ: houseLayout.footprint.minZ - 0.6,
+      maxZ: houseLayout.footprint.maxZ + 0.6,
     };
 
     const isAgentInsideHouseZone = (x: number, z: number) =>
@@ -1673,8 +1931,258 @@ export function House3DScene({
       z > houseSafeBox.minZ &&
       z < houseSafeBox.maxZ;
 
-    const ensureAgentOutsideHouse = (agent: PersistedAgent3D) => {
-      if (isAgentInsideHouseZone(agent.x, agent.z) || isPositionBlocked(agent.x, agent.z, 0)) {
+    // Guard raised porch & terrace side edges so pathfinding ALWAYS climbs up/down the stairs
+    const isOffDeckDropEdge = (wx: number, wz: number): boolean => {
+      const lx = wx - HOUSE_POS.x;
+      const lz = wz - HOUSE_POS.z;
+      // Front porch side edges (X = ±13.0, Z in [7.0, 11.45])
+      if (lz >= 6.8 && lz <= 11.65) {
+        if (Math.abs(lx - -13.0) < 0.45 || Math.abs(lx - 13.0) < 0.45) return true;
+      }
+      // Front porch south edge outside stairs (lx outside [-3.0, +3.0])
+      if (Math.abs(lz - 11.45) < 0.45 && lx >= -13.3 && lx <= 13.3 && (lx < -2.95 || lx > 2.95)) {
+        return true;
+      }
+      // Rear terrace side edges (X = ±6.5, Z in [-12.4, -9.0])
+      if (lz >= -12.6 && lz <= -8.8) {
+        if (Math.abs(lx - -6.5) < 0.45 || Math.abs(lx - 6.5) < 0.45) return true;
+      }
+      // Rear terrace north edge outside stairs (lx outside [-2.6, +2.6])
+      if (Math.abs(lz - -12.4) < 0.45 && lx >= -6.8 && lx <= 6.8 && (lx < -2.55 || lx > 2.55)) {
+        return true;
+      }
+      return false;
+    };
+
+    const isNavWalkable = (wx: number, wz: number): boolean => {
+      if (Math.abs(wx) > 28 || Math.abs(wz) > 22) return false;
+      if (isOffDeckDropEdge(wx, wz)) return false;
+      if (isPositionBlocked(wx, wz, 0)) return false;
+      const pad = 0.12;
+      if (
+        isPositionBlocked(wx + pad, wz, 0) ||
+        isPositionBlocked(wx - pad, wz, 0) ||
+        isPositionBlocked(wx, wz + pad, 0) ||
+        isPositionBlocked(wx, wz - pad, 0)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const NAV_MIN_X = -28;
+    const NAV_MAX_X = 28;
+    const NAV_MIN_Z = -22;
+    const NAV_MAX_Z = 22;
+    const NAV_CELL = 0.65;
+    const NAV_COLS = Math.ceil((NAV_MAX_X - NAV_MIN_X) / NAV_CELL) + 1;
+    const NAV_ROWS = Math.ceil((NAV_MAX_Z - NAV_MIN_Z) / NAV_CELL) + 1;
+    const navGrid = new Uint8Array(NAV_COLS * NAV_ROWS);
+
+    for (let r = 0; r < NAV_ROWS; r += 1) {
+      const wz = NAV_MIN_Z + r * NAV_CELL;
+      for (let c = 0; c < NAV_COLS; c += 1) {
+        const wx = NAV_MIN_X + c * NAV_CELL;
+        navGrid[r * NAV_COLS + c] = isNavWalkable(wx, wz) ? 1 : 0;
+      }
+    }
+
+    const worldToNav = (wx: number, wz: number): [number, number] => [
+      THREE.MathUtils.clamp(Math.round((wx - NAV_MIN_X) / NAV_CELL), 0, NAV_COLS - 1),
+      THREE.MathUtils.clamp(Math.round((wz - NAV_MIN_Z) / NAV_CELL), 0, NAV_ROWS - 1),
+    ];
+
+    const navToWorld = (c: number, r: number): { x: number; z: number } => ({
+      x: NAV_MIN_X + c * NAV_CELL,
+      z: NAV_MIN_Z + r * NAV_CELL,
+    });
+
+    const findNearestWalkableCell = (c0: number, r0: number): [number, number] | null => {
+      if (navGrid[r0 * NAV_COLS + c0] === 1) return [c0, r0];
+      for (let rad = 1; rad <= 10; rad += 1) {
+        let best: [number, number] | null = null;
+        let bestDist = Infinity;
+        for (let dr = -rad; dr <= rad; dr += 1) {
+          for (let dc = -rad; dc <= rad; dc += 1) {
+            if (Math.abs(dr) !== rad && Math.abs(dc) !== rad) continue;
+            const c = c0 + dc;
+            const r = r0 + dr;
+            if (c < 0 || c >= NAV_COLS || r < 0 || r >= NAV_ROWS) continue;
+            if (navGrid[r * NAV_COLS + c] !== 1) continue;
+            const d = dc * dc + dr * dr;
+            if (d < bestDist) {
+              bestDist = d;
+              best = [c, r];
+            }
+          }
+        }
+        if (best) return best;
+      }
+      return null;
+    };
+
+    const hasNavLineOfSight = (ax: number, az: number, bx: number, bz: number): boolean => {
+      const dist = Math.hypot(bx - ax, bz - az);
+      const steps = Math.max(1, Math.ceil(dist / 0.25));
+      for (let i = 1; i < steps; i += 1) {
+        const t = i / steps;
+        const px = ax + (bx - ax) * t;
+        const pz = az + (bz - az) * t;
+        if (isOffDeckDropEdge(px, pz) || isPositionBlocked(px, pz, 0)) return false;
+      }
+      return true;
+    };
+
+    const findNavPath = (
+      startX: number,
+      startZ: number,
+      goalX: number,
+      goalZ: number
+    ): Array<{ x: number; z: number }> => {
+      if (hasNavLineOfSight(startX, startZ, goalX, goalZ)) {
+        return [{ x: goalX, z: goalZ }];
+      }
+
+      const [scRaw, srRaw] = worldToNav(startX, startZ);
+      const [gcRaw, grRaw] = worldToNav(goalX, goalZ);
+      const startCell = findNearestWalkableCell(scRaw, srRaw);
+      const goalCell = findNearestWalkableCell(gcRaw, grRaw);
+      if (!startCell || !goalCell) return [{ x: goalX, z: goalZ }];
+
+      const [sc, sr] = startCell;
+      const [gc, gr] = goalCell;
+      const total = NAV_COLS * NAV_ROWS;
+      const gScore = new Float32Array(total);
+      gScore.fill(Infinity);
+      const fScore = new Float32Array(total);
+      fScore.fill(Infinity);
+      const cameFrom = new Int32Array(total);
+      cameFrom.fill(-1);
+      const closed = new Uint8Array(total);
+      const inOpen = new Uint8Array(total);
+
+      const startIdx = sr * NAV_COLS + sc;
+      const goalIdx = gr * NAV_COLS + gc;
+      const openList: number[] = [startIdx];
+      inOpen[startIdx] = 1;
+      gScore[startIdx] = 0;
+
+      const heuristic = (c: number, r: number) => {
+        const dx = Math.abs(gc - c);
+        const dy = Math.abs(gr - r);
+        return dx + dy + (1.4142135 - 2) * Math.min(dx, dy);
+      };
+      fScore[startIdx] = heuristic(sc, sr);
+
+      const dirs: Array<[number, number, number]> = [
+        [1, 0, 1],
+        [-1, 0, 1],
+        [0, 1, 1],
+        [0, -1, 1],
+        [1, 1, 1.4142135],
+        [-1, 1, 1.4142135],
+        [1, -1, 1.4142135],
+        [-1, -1, 1.4142135],
+      ];
+
+      let found = false;
+      let iter = 0;
+      while (openList.length > 0 && iter < 4500) {
+        iter += 1;
+        let bestPos = 0;
+        let current = openList[0];
+        let bestF = fScore[current];
+        for (let i = 1; i < openList.length; i += 1) {
+          const cand = openList[i];
+          if (fScore[cand] < bestF) {
+            bestF = fScore[cand];
+            current = cand;
+            bestPos = i;
+          }
+        }
+        if (current === goalIdx) {
+          found = true;
+          break;
+        }
+        openList[bestPos] = openList[openList.length - 1];
+        openList.pop();
+        inOpen[current] = 0;
+        closed[current] = 1;
+
+        const cc = current % NAV_COLS;
+        const cr = (current - cc) / NAV_COLS;
+
+        for (const [dc, dr, cost] of dirs) {
+          const nc = cc + dc;
+          const nr = cr + dr;
+          if (nc < 0 || nc >= NAV_COLS || nr < 0 || nr >= NAV_ROWS) continue;
+          const nIdx = nr * NAV_COLS + nc;
+          if (closed[nIdx] || navGrid[nIdx] !== 1) continue;
+          // Prevent diagonal corner cutting through wall edges
+          if (dc !== 0 && dr !== 0) {
+            if (navGrid[cr * NAV_COLS + nc] !== 1 || navGrid[nr * NAV_COLS + cc] !== 1) {
+              continue;
+            }
+          }
+          const tentativeG = gScore[current] + cost;
+          if (tentativeG < gScore[nIdx]) {
+            cameFrom[nIdx] = current;
+            gScore[nIdx] = tentativeG;
+            fScore[nIdx] = tentativeG + heuristic(nc, nr);
+            if (!inOpen[nIdx]) {
+              openList.push(nIdx);
+              inOpen[nIdx] = 1;
+            }
+          }
+        }
+      }
+
+      if (!found) return [{ x: goalX, z: goalZ }];
+
+      const rawPath: Array<{ x: number; z: number }> = [];
+      let cur = goalIdx;
+      while (cur !== -1 && cur !== startIdx) {
+        const c = cur % NAV_COLS;
+        const r = (cur - c) / NAV_COLS;
+        rawPath.push(navToWorld(c, r));
+        cur = cameFrom[cur];
+      }
+      rawPath.reverse();
+      if (rawPath.length > 0 && !isPositionBlocked(goalX, goalZ, 0) && !isOffDeckDropEdge(goalX, goalZ)) {
+        rawPath[rawPath.length - 1] = { x: goalX, z: goalZ };
+      }
+
+      // Greedy line-of-sight string-pulling so agents take clean diagonal shortcuts through doorways
+      const smoothed: Array<{ x: number; z: number }> = [];
+      let anchorX = startX;
+      let anchorZ = startZ;
+      let idx = 0;
+      while (idx < rawPath.length) {
+        let furthest = idx;
+        for (let j = rawPath.length - 1; j > idx; j -= 1) {
+          if (hasNavLineOfSight(anchorX, anchorZ, rawPath[j].x, rawPath[j].z)) {
+            furthest = j;
+            break;
+          }
+        }
+        smoothed.push(rawPath[furthest]);
+        anchorX = rawPath[furthest].x;
+        anchorZ = rawPath[furthest].z;
+        idx = furthest + 1;
+      }
+      return smoothed;
+    };
+
+    const ensureAgentOnValidGround = (agent: PersistedAgent3D) => {
+      if (isPositionBlocked(agent.x, agent.z, 0)) {
+        const [c, r] = worldToNav(agent.x, agent.z);
+        const nearest = findNearestWalkableCell(c, r);
+        if (nearest) {
+          const p = navToWorld(nearest[0], nearest[1]);
+          agent.x = p.x;
+          agent.z = p.z;
+          return;
+        }
         const safeIdx = findNearestWaypointIndex(agent.x, agent.z);
         const wp = SCENE_WAYPOINTS[safeIdx];
         agent.x = wp.x;
@@ -1686,31 +2194,35 @@ export function House3DScene({
       }
     };
 
-    ensureAgentOutsideHouse(persistedPrimaryAgent);
-    persisted3dAgents.forEach((a) => ensureAgentOutsideHouse(a));
+    // Keep fresh loads clear of wall colliders
+    ensureAgentOnValidGround(persistedPrimaryAgent);
+    persisted3dAgents.forEach((a) => ensureAgentOnValidGround(a));
 
-    // Smooth steering helper that walks strictly around the outside perimeter + slides off obstacles
+    const agentPaths = new Map<string, Array<{ x: number; z: number }>>();
+
+    // Smooth steering helper that slides cleanly off walls/obstacles; allowIndoor lets summoned agents enter house & Studio
     const moveAgentToward = (
       agent: PersistedAgent3D,
       tx: number,
       tz: number,
       dt: number,
       selfId: string,
-      maxSpeed: number
+      maxSpeed: number,
+      allowIndoor = false
     ): number => {
       const dx = tx - agent.x;
       const dz = tz - agent.z;
       const dist = Math.hypot(dx, dz);
-      if (dist < 0.05) {
-        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 7.5, dt);
+      if (dist < 0.04) {
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 8.0, dt);
         agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
         return dist;
       }
 
       // Gently slow down as the character arrives at the stop point
-      const arriveFactor = Math.min(1, dist / 1.45);
+      const arriveFactor = Math.min(1, dist / 1.1);
       const targetSpeed = maxSpeed * Math.max(0.32, arriveFactor);
-      agent.speed = THREE.MathUtils.damp(agent.speed, targetSpeed, 5.2, dt);
+      agent.speed = THREE.MathUtils.damp(agent.speed, targetSpeed, 6.0, dt);
 
       // Desired direction + subtle soft avoidance from neighboring agents
       let dirX = dx / dist;
@@ -1721,8 +2233,8 @@ export function House3DScene({
         const ox = agent.x - other.x;
         const oz = agent.z - other.z;
         const od = Math.hypot(ox, oz);
-        if (od > 0.01 && od < 1.35) {
-          const strength = ((1.35 - od) / 1.35) * 0.65;
+        if (od > 0.01 && od < 1.15) {
+          const strength = ((1.15 - od) / 1.15) * 0.45;
           dirX += (ox / od) * strength;
           dirZ += (oz / od) * strength;
         }
@@ -1737,18 +2249,20 @@ export function House3DScene({
 
       const prevYaw = agent.yaw;
       agent.targetYaw = Math.atan2(dirX, dirZ);
-      agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-6.2 * dt));
+      agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-7.5 * dt));
       let dYaw = agent.yaw - prevYaw;
       while (dYaw > Math.PI) dYaw -= Math.PI * 2;
       while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-      agent.turnRate = THREE.MathUtils.damp(agent.turnRate, dYaw / Math.max(0.008, dt), 6.0, dt);
+      agent.turnRate = THREE.MathUtils.damp(agent.turnRate, dYaw / Math.max(0.008, dt), 6.5, dt);
 
       const moveStep = Math.min(dist, agent.speed * dt);
       const nx = agent.x + dirX * moveStep;
       const nz = agent.z + dirZ * moveStep;
 
       const blocked = (px: number, pz: number) =>
-        isAgentInsideHouseZone(px, pz) || isPositionBlocked(px, pz, 0);
+        (!allowIndoor && isAgentInsideHouseZone(px, pz)) ||
+        isPositionBlocked(px, pz, 0) ||
+        (allowIndoor && isOffDeckDropEdge(px, pz));
 
       let movedDist = 0;
       if (!blocked(nx, nz)) {
@@ -1762,62 +2276,106 @@ export function House3DScene({
         movedDist = Math.abs(nz - agent.z);
         agent.z = nz;
       } else {
-        // Re-route cleanly to nearest outer ring node if ever pinched
+        // Gentle stall recovery: clear cached path so A* re-plans on the next frame
         agent.speed = 0;
-        const safeIdx = findNearestWaypointIndex(agent.x, agent.z);
-        agent.wpIndex = safeIdx;
+        if (allowIndoor) {
+          agentPaths.delete(selfId);
+        } else {
+          agent.wpIndex = findNearestWaypointIndex(agent.x, agent.z);
+        }
       }
 
       agent.walkPhase = (agent.walkPhase + movedDist / AGENT_STRIDE_LEN) % 1;
       return dist;
     };
 
-    // Advance agent movement around the perimeter ring (never cutting through the house!)
+    const followNavPath = (
+      agent: PersistedAgent3D,
+      selfId: string,
+      goalX: number,
+      goalZ: number,
+      dt: number,
+      speed: number,
+      arriveDist = 0.28
+    ): { arrived: boolean; speedNorm: number } => {
+      const distToGoal = Math.hypot(goalX - agent.x, goalZ - agent.z);
+      if (distToGoal <= arriveDist) {
+        agentPaths.delete(selfId);
+        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 9.0, dt);
+        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 7.0, dt);
+        return { arrived: true, speedNorm: 0 };
+      }
+
+      let path = agentPaths.get(selfId);
+      const lastPt = path && path.length > 0 ? path[path.length - 1] : null;
+      if (!path || path.length === 0 || !lastPt || Math.hypot(lastPt.x - goalX, lastPt.z - goalZ) > 0.65) {
+        path = findNavPath(agent.x, agent.z, goalX, goalZ);
+        agentPaths.set(selfId, path);
+      }
+
+      while (path.length > 1 && Math.hypot(path[0].x - agent.x, path[0].z - agent.z) < 0.48) {
+        path.shift();
+      }
+
+      const nextPt = path[0] || { x: goalX, z: goalZ };
+      const d = moveAgentToward(agent, nextPt.x, nextPt.z, dt, selfId, speed, true);
+      if (d < 0.32 && path.length > 1) {
+        path.shift();
+      }
+      return {
+        arrived: Math.hypot(goalX - agent.x, goalZ - agent.z) <= arriveDist,
+        speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED),
+      };
+    };
+
+    // Advance agent movement (summoned/indoor uses A*; idle strolls around outdoor perimeter ring)
     const advanceAgent = (
       agent: PersistedAgent3D,
       selfId: string,
       now: number,
       dt: number,
       allowWalk: boolean,
-      forcedSpot: Waypoint3D | null
+      forcedSpot: Waypoint3D | null,
+      isSummoned = false
     ): { moving: boolean; speedNorm: number } => {
-      ensureAgentOutsideHouse(agent);
+      ensureAgentOnValidGround(agent);
 
       if (forcedSpot) {
-        const goalIdx = findNearestWaypointIndex(forcedSpot.x, forcedSpot.z);
-        const directDist = Math.hypot(forcedSpot.x - agent.x, forcedSpot.z - agent.z);
-
-        // Walk around the perimeter ring first if far away from forced front-lawn spot
-        if (directDist > 7.5 && agent.wpIndex !== goalIdx) {
-          const nextIdx = nextRingStep(agent.wpIndex, goalIdx);
-          const wp = SCENE_WAYPOINTS[nextIdx];
-          const d = moveAgentToward(agent, wp.x, wp.z, dt, selfId, AGENT_WALK_SPEED * 1.15);
-          if (d < 0.7) {
-            agent.wpIndex = nextIdx;
-          }
-          return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
-        }
-
-        const d = moveAgentToward(
+        const res = followNavPath(
           agent,
+          selfId,
           forcedSpot.x,
           forcedSpot.z,
           dt,
-          selfId,
-          AGENT_WALK_SPEED * 1.1
+          isSummoned ? AGENT_WALK_SPEED * 1.48 : AGENT_WALK_SPEED * 1.15,
+          isSummoned ? 0.26 : 0.35
         );
-        if (d > 0.35) {
-          return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
+        if (!res.arrived) {
+          return { moving: true, speedNorm: res.speedNorm };
         }
 
-        agent.speed = THREE.MathUtils.damp(agent.speed, 0, 8.0, dt);
-        agent.turnRate = THREE.MathUtils.damp(agent.turnRate, 0, 6.0, dt);
         if (forcedSpot.faceX !== undefined && forcedSpot.faceZ !== undefined) {
           agent.targetYaw = Math.atan2(forcedSpot.faceX - agent.x, forcedSpot.faceZ - agent.z);
-          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-5.0 * dt));
+          agent.yaw = lerpAngle(agent.yaw, agent.targetYaw, 1 - Math.exp(-8.5 * dt));
         }
         return { moving: false, speedNorm: 0 };
       }
+
+      // If agent is currently inside the house after a summon ended, smoothly walk back out via A*
+      if (isAgentInsideHouseZone(agent.x, agent.z)) {
+        const exitIdx = findNearestWaypointIndex(agent.x, agent.z);
+        const exitWp = SCENE_WAYPOINTS[exitIdx];
+        const res = followNavPath(agent, selfId, exitWp.x, exitWp.z, dt, AGENT_WALK_SPEED * 1.1, 0.5);
+        if (res.arrived) {
+          agent.wpIndex = exitIdx;
+          agent.goalWpIndex = exitIdx;
+          agent.phase = 'waiting';
+          agent.waitUntilMs = now + 2600;
+        }
+        return { moving: !res.arrived, speedNorm: res.speedNorm };
+      }
+
+      agentPaths.delete(selfId);
 
       if (!allowWalk) {
         agent.speed = THREE.MathUtils.damp(agent.speed, 0, 7.5, dt);
@@ -1844,13 +2402,13 @@ export function House3DScene({
         return { moving: false, speedNorm: 0 };
       }
 
-      // Walk step-by-step along adjacent perimeter nodes so paths ALWAYS clear the house & cemetery
+      // Walk step-by-step along adjacent perimeter nodes
       const targetIdx =
         agent.wpIndex === agent.goalWpIndex
           ? agent.goalWpIndex
           : nextRingStep(agent.wpIndex, agent.goalWpIndex);
       const wp = SCENE_WAYPOINTS[targetIdx] || SCENE_WAYPOINTS[0];
-      const dist = moveAgentToward(agent, wp.x, wp.z, dt, selfId, AGENT_WALK_SPEED);
+      const dist = moveAgentToward(agent, wp.x, wp.z, dt, selfId, AGENT_WALK_SPEED, false);
 
       if (dist < 0.72) {
         agent.wpIndex = targetIdx;
@@ -1866,15 +2424,251 @@ export function House3DScene({
       return { moving: true, speedNorm: Math.min(1, agent.speed / AGENT_WALK_SPEED) };
     };
 
+    // Active summon-to-user tracker & neighbor wave cooldowns
+    const summonedTargetMap = new Map<
+      string,
+      { spot: Waypoint3D; untilMs: number; greeted: boolean; waveUntilMs: number }
+    >();
+    const socialWaveCooldown = new Map<string, number>();
+
+    // Picks a walkable point close & directly in front of the user (works inside the Studio, rooms, and outdoors!)
+    const computeSpotNearCamera = (): Waypoint3D => {
+      const camDir = new THREE.Vector3();
+      camera.getWorldDirection(camDir);
+      camDir.y = 0;
+      if (camDir.lengthSq() < 0.001) camDir.set(0, 0, -1);
+      camDir.normalize();
+
+      const camRight = new THREE.Vector3(-camDir.z, 0, camDir.x);
+      const isCloseView = fpState.active || camera.position.y < 5.2;
+
+      const candidatePoints: Array<{ x: number; z: number }> = [];
+      if (isCloseView) {
+        // Stand close face-to-face ~2.0m in front of the user
+        const dists = [2.05, 1.75, 2.5, 3.0];
+        const offsets = [0, 0.75, -0.75, 1.35, -1.35];
+        for (const d of dists) {
+          for (const lat of offsets) {
+            candidatePoints.push({
+              x: camera.position.x + camDir.x * d + camRight.x * lat,
+              z: camera.position.z + camDir.z * d + camRight.z * lat,
+            });
+          }
+        }
+      } else {
+        // High orbit camera: stand near the viewer's focus point, shifted toward the camera
+        const toCamX = camera.position.x - controls.target.x;
+        const toCamZ = camera.position.z - controls.target.z;
+        const toCamLen = Math.hypot(toCamX, toCamZ) || 1;
+        const ux = toCamX / toCamLen;
+        const uz = toCamZ / toCamLen;
+        const sideX = -uz;
+        const sideZ = ux;
+        for (const pull of [1.8, 3.2, 0.6, 5.0]) {
+          for (const lat of [0, 1.0, -1.0]) {
+            candidatePoints.push({
+              x: controls.target.x + ux * pull + sideX * lat,
+              z: controls.target.z + uz * pull + sideZ * lat,
+            });
+          }
+        }
+      }
+
+      for (const c of candidatePoints) {
+        const clampedX = THREE.MathUtils.clamp(c.x, -26.5, 26.5);
+        const clampedZ = THREE.MathUtils.clamp(c.z, -20.5, 20.5);
+        if (isNavWalkable(clampedX, clampedZ)) {
+          return {
+            x: clampedX,
+            z: clampedZ,
+            waitMs: 12000,
+            faceX: camera.position.x,
+            faceZ: camera.position.z,
+          };
+        }
+      }
+
+      // Snap directly to nearest walkable cell to camera/target
+      const anchor = isCloseView ? camera.position : controls.target;
+      const [c0, r0] = worldToNav(anchor.x, anchor.z);
+      const cell = findNearestWalkableCell(c0, r0);
+      if (cell) {
+        const p = navToWorld(cell[0], cell[1]);
+        return {
+          x: p.x,
+          z: p.z,
+          waitMs: 12000,
+          faceX: camera.position.x,
+          faceZ: camera.position.z,
+        };
+      }
+
+      const nearest = SCENE_WAYPOINTS[findNearestWaypointIndex(anchor.x, anchor.z)];
+      return {
+        x: nearest.x,
+        z: nearest.z,
+        waitMs: 12000,
+        faceX: camera.position.x,
+        faceZ: camera.position.z,
+      };
+    };
+
+    summonAgentRef.current = (rawQuery: string): string | null => {
+      const q = normalizeMatchText(rawQuery);
+      if (!q) return null;
+      const sNow = stateRef.current;
+
+      let matchedId: string | null = null;
+      let matchedLabel: string | null = null;
+
+      // Match strictly by exact configured "Nome / Rótulo" (keyName)
+      for (const api of sNow.secondaryOnlineApis) {
+        const kName = normalizeMatchText(api.keyName);
+        if (kName && q === kName) {
+          matchedId = api.id;
+          matchedLabel = api.keyName.trim();
+          break;
+        }
+      }
+
+      if (!matchedId && !sNow.primaryIsOffline && sNow.primaryKeyName) {
+        const pName = normalizeMatchText(sNow.primaryKeyName);
+        if (pName && q === pName) {
+          matchedId = '__primary__';
+          matchedLabel = sNow.primaryKeyName;
+        }
+      }
+
+      if (!matchedId || !matchedLabel) return null;
+      const nowMs = performance.now();
+      const spot = computeSpotNearCamera();
+      const agent = matchedId === '__primary__' ? persistedPrimaryAgent : persisted3dAgents.get(matchedId);
+      if (agent) {
+        agentPaths.set(matchedId, findNavPath(agent.x, agent.z, spot.x, spot.z));
+      }
+      summonedTargetMap.set(matchedId, {
+        spot,
+        untilMs: nowMs + 24000,
+        greeted: false,
+        waveUntilMs: 0,
+      });
+      return matchedLabel;
+    };
+
+    const resolveAmbientEmotionAndGaze = (
+      selfId: string,
+      agent: PersistedAgent3D,
+      moving: boolean,
+      now: number,
+      sNow: typeof stateRef.current
+    ): { emotion: CharacterEmotion; gazeYaw: number; gazePitch: number } => {
+      // 1. Explicit emotion command (prompt sentiment / approval / error / success)
+      const emoCmd = emotionOverrideRef.current;
+      if (emoCmd && now < emoCmd.untilMs && (emoCmd.targetId === selfId || emoCmd.targetId === '*')) {
+        const gYaw =
+          sNow.visualMode && !moving
+            ? angleDiff(agent.yaw, Math.atan2(camera.position.x - agent.x, camera.position.z - agent.z))
+            : 0;
+        return { emotion: emoCmd.emotion, gazeYaw: gYaw, gazePitch: 0 };
+      }
+
+      // 2. If summoned to the user, wave upon arrival then hold warm attentive eye contact
+      const summoned = summonedTargetMap.get(selfId);
+      if (summoned && now < summoned.untilMs) {
+        const floorY = sampleFloorY(agent.x, agent.z);
+        const dx = camera.position.x - agent.x;
+        const dz = camera.position.z - agent.z;
+        const horiz = Math.max(0.5, Math.hypot(dx, dz));
+        const eyeY = floorY + 1.65;
+        const toCamYaw = Math.atan2(dx, dz);
+        const relYaw = angleDiff(agent.yaw, toCamYaw);
+        const relPitch = THREE.MathUtils.clamp(-Math.atan2(camera.position.y - eyeY, horiz), -0.35, 0.25);
+        if (!moving && now < summoned.waveUntilMs) {
+          return { emotion: 'wave', gazeYaw: relYaw, gazePitch: relPitch };
+        }
+        return {
+          emotion: sNow.sophiaMode === 'working' && selfId === '__primary__' ? 'thinking' : 'happy',
+          gazeYaw: relYaw,
+          gazePitch: relPitch,
+        };
+      }
+
+      // 3. Environmental & social idle reactions while paused at a waypoint
+      if (!moving && agent.phase === 'waiting') {
+        const waveUntil = socialWaveCooldown.get(selfId) || 0;
+        if (now < waveUntil) {
+          return { emotion: 'wave', gazeYaw: 0, gazePitch: 0 };
+        }
+
+        // Friendly wave to a nearby living character
+        const canWave = now > waveUntil + 14000;
+        if (canWave) {
+          let neighborPos: { x: number; z: number } | null = null;
+          if (selfId !== '__primary__' && !sNow.primaryIsOffline) {
+            const d = Math.hypot(persistedPrimaryAgent.x - agent.x, persistedPrimaryAgent.z - agent.z);
+            if (d > 1.2 && d < 5.5) neighborPos = persistedPrimaryAgent;
+          }
+          if (!neighborPos) {
+            persisted3dAgents.forEach((other, oid) => {
+              if (neighborPos || oid === selfId) return;
+              const d = Math.hypot(other.x - agent.x, other.z - agent.z);
+              if (d > 1.2 && d < 5.5) neighborPos = other;
+            });
+          }
+          if (neighborPos) {
+            agent.targetYaw = Math.atan2(neighborPos.x - agent.x, neighborPos.z - agent.z);
+            socialWaveCooldown.set(selfId, now + 2600);
+            return { emotion: 'wave', gazeYaw: 0, gazePitch: 0 };
+          }
+        }
+
+        // Glancing thoughtfully toward cemetery crosses when APIs are offline
+        if ((agent.wpIndex === 2 || agent.wpIndex === 3) && sNow.failedApis.length > 0) {
+          const cemeteryYaw = Math.atan2(CEMETERY_POS.x - agent.x, CEMETERY_POS.z - agent.z);
+          return {
+            emotion: Math.floor((now / 4500) + agent.wpIndex) % 2 === 0 ? 'sad' : 'thinking',
+            gazeYaw: angleDiff(agent.yaw, cemeteryYaw),
+            gazePitch: 0.14,
+          };
+        }
+
+        // Looking up at the house / skylight while standing near front lawn
+        if (agent.wpIndex === 0 || agent.wpIndex === 11) {
+          const cycle = (now * 0.00028 + (selfId === '__primary__' ? 0 : 1.7)) % 1;
+          if (cycle > 0.62) {
+            return { emotion: 'look_up', gazeYaw: 0, gazePitch: -0.18 };
+          }
+        }
+
+        // Periodic thoughtful pose while idling
+        const thinkCycle = (now * 0.00022 + (selfId === '__primary__' ? 0.3 : 2.1)) % 1;
+        if (thinkCycle > 0.78) {
+          return { emotion: 'thinking', gazeYaw: 0, gazePitch: 0 };
+        }
+      }
+
+      return { emotion: 'neutral', gazeYaw: 0, gazePitch: 0 };
+    };
+
+    const angleDiff = (from: number, to: number): number => {
+      let d = to - from;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      return d;
+    };
+
     const poseCharacter = (
       rig: CharacterRig,
       agent: PersistedAgent3D,
       moving: boolean,
       now: number,
       isWorking = false,
-      speedNorm = 1
+      speedNorm = 1,
+      emotion: CharacterEmotion = 'neutral',
+      gazeYaw = 0,
+      gazePitch = 0
     ) => {
-      const y = groundHeightAt(agent.x, agent.z);
+      const y = sampleFloorY(agent.x, agent.z);
       rig.group.position.set(agent.x, y, agent.z);
       rig.group.rotation.y = agent.yaw;
 
@@ -1887,32 +2681,11 @@ export function House3DScene({
           isWorking,
           rig.seed,
           speedNorm,
-          agent.turnRate
+          agent.turnRate,
+          emotion,
+          gazeYaw,
+          gazePitch
         );
-        return;
-      }
-
-      if (moving) {
-        const swing = Math.sin(agent.walkPhase * Math.PI * 2) * 0.55;
-        rig.leftLeg.rotation.x = swing;
-        rig.rightLeg.rotation.x = -swing;
-        rig.leftArm.rotation.x = -swing * 0.72;
-        rig.rightArm.rotation.x = swing * 0.72;
-        rig.bodyPivot.position.y = Math.abs(Math.sin(agent.walkPhase * Math.PI * 2)) * 0.08;
-      } else if (isWorking) {
-        const bob = Math.sin(now * 0.008) * 0.04;
-        rig.leftLeg.rotation.x = 0;
-        rig.rightLeg.rotation.x = 0;
-        rig.leftArm.rotation.x = -0.65 + Math.sin(now * 0.015) * 0.12;
-        rig.rightArm.rotation.x = -0.65 - Math.sin(now * 0.015) * 0.12;
-        rig.bodyPivot.position.y = bob;
-      } else {
-        const idleBreath = Math.sin(now * 0.0022 + agent.wpIndex) * 0.025;
-        rig.leftLeg.rotation.x *= 0.85;
-        rig.rightLeg.rotation.x *= 0.85;
-        rig.leftArm.rotation.x = Math.sin(now * 0.0018) * 0.06;
-        rig.rightArm.rotation.x = -Math.sin(now * 0.0018) * 0.06;
-        rig.bodyPivot.position.y = idleBreath;
       }
     };
 
@@ -1927,8 +2700,8 @@ export function House3DScene({
 
       const s = stateRef.current;
 
-      // Smoothly transition FOV between orbit (42°) and spacious first-person (70°)
-      const targetFov = fpState.active ? 70 : 42;
+      // Smoothly transition FOV between orbit (42°), cinema Studio (54°), and first-person (70°)
+      const targetFov = fpState.active ? 70 : s.activePreset === 'studio' ? 54 : 42;
       if (Math.abs(camera.fov - targetFov) > 0.05) {
         camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 7.5, dt);
         camera.updateProjectionMatrix();
@@ -2099,8 +2872,21 @@ export function House3DScene({
 
       // Main character movement
       if (mainRig && mainRig.group.visible) {
-        const forced =
-          s.sophiaMode === 'chatting'
+        const pSummon = summonedTargetMap.get('__primary__');
+        const pSummonActive = pSummon && now < pSummon.untilMs ? pSummon : null;
+        if (pSummon && !pSummonActive) summonedTargetMap.delete('__primary__');
+
+        if (pSummonActive) {
+          if (fpState.active && Math.hypot(camera.position.x - pSummonActive.spot.x, camera.position.z - pSummonActive.spot.z) > 3.6) {
+            pSummonActive.spot = computeSpotNearCamera();
+          }
+          pSummonActive.spot.faceX = camera.position.x;
+          pSummonActive.spot.faceZ = camera.position.z;
+        }
+
+        const forced = pSummonActive
+          ? pSummonActive.spot
+          : s.sophiaMode === 'chatting'
             ? CHAT_SPOT
             : s.sophiaMode === 'working'
               ? WORK_SPOT
@@ -2111,7 +2897,19 @@ export function House3DScene({
           now,
           dt,
           s.routineEnabled,
-          forced
+          forced,
+          Boolean(pSummonActive)
+        );
+        if (pSummonActive && !moving && !pSummonActive.greeted) {
+          pSummonActive.greeted = true;
+          pSummonActive.waveUntilMs = now + 2600;
+        }
+        const reaction = resolveAmbientEmotionAndGaze(
+          '__primary__',
+          persistedPrimaryAgent,
+          moving,
+          now,
+          s
         );
         poseCharacter(
           mainRig,
@@ -2119,7 +2917,10 @@ export function House3DScene({
           moving,
           now,
           !moving && s.sophiaMode === 'working',
-          speedNorm
+          speedNorm,
+          reaction.emotion,
+          reaction.gazeYaw,
+          reaction.gazePitch
         );
       }
 
@@ -2127,8 +2928,41 @@ export function House3DScene({
       secondaryRigs.forEach((rig, id) => {
         const agent = persisted3dAgents.get(id);
         if (!agent) return;
-        const { moving, speedNorm } = advanceAgent(agent, id, now, dt, s.routineEnabled, null);
-        poseCharacter(rig, agent, moving, now, false, speedNorm);
+        const secSummon = summonedTargetMap.get(id);
+        const secSummonActive = secSummon && now < secSummon.untilMs ? secSummon : null;
+        if (secSummon && !secSummonActive) summonedTargetMap.delete(id);
+        if (secSummonActive) {
+          if (fpState.active && Math.hypot(camera.position.x - secSummonActive.spot.x, camera.position.z - secSummonActive.spot.z) > 3.6) {
+            secSummonActive.spot = computeSpotNearCamera();
+          }
+          secSummonActive.spot.faceX = camera.position.x;
+          secSummonActive.spot.faceZ = camera.position.z;
+        }
+        const { moving, speedNorm } = advanceAgent(
+          agent,
+          id,
+          now,
+          dt,
+          s.routineEnabled,
+          secSummonActive ? secSummonActive.spot : null,
+          Boolean(secSummonActive)
+        );
+        if (secSummonActive && !moving && !secSummonActive.greeted) {
+          secSummonActive.greeted = true;
+          secSummonActive.waveUntilMs = now + 2600;
+        }
+        const reaction = resolveAmbientEmotionAndGaze(id, agent, moving, now, s);
+        poseCharacter(
+          rig,
+          agent,
+          moving,
+          now,
+          false,
+          speedNorm,
+          reaction.emotion,
+          reaction.gazeYaw,
+          reaction.gazePitch
+        );
       });
 
       renderer.render(scene, camera);
@@ -2153,6 +2987,8 @@ export function House3DScene({
     return () => {
       disposed = true;
       syncEntitiesRef.current = null;
+      syncStudioPanelsRef.current = null;
+      summonAgentRef.current = null;
       fpControlRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (fallbackTimer !== null) clearTimeout(fallbackTimer);
@@ -2334,17 +3170,157 @@ export function House3DScene({
               </div>
             )}
 
-            {selectedApi && onRetestApis && (
-              <button
-                type="button"
-                onClick={onRetestApis}
-                disabled={apiHealthTesting}
-                className="mt-2.5 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/15 disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3 w-3 ${apiHealthTesting ? 'animate-spin' : ''}`} />
-                <span>{apiHealthTesting ? 'Testando…' : 'Testar novamente'}</span>
-              </button>
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {selectedApi && onRetestApis && (
+                <button
+                  type="button"
+                  onClick={onRetestApis}
+                  disabled={apiHealthTesting}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/15 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${apiHealthTesting ? 'animate-spin' : ''}`} />
+                  <span>{apiHealthTesting ? 'Testando…' : 'Testar novamente'}</span>
+                </button>
+              )}
+              {activeApiCard.status === 'online' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = summonAgentRef.current?.(activeApiCard.keyName);
+                    if (matched) setSummonToast(`${matched} está vindo até você`);
+                    onCallAgent?.(activeApiCard.keyName);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/35"
+                >
+                  <UserCheck className="h-3 w-3" />
+                  <span>Chamar</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Brief toast when an agent is called by name or displays media in Studio */}
+        {!compact && summonToast && (
+          <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-md border border-sky-400/35 bg-[#0c121c]/95 px-3 py-1 text-[11px] font-medium text-sky-200 shadow-lg">
+            {summonToast}
+          </div>
+        )}
+
+        {/* Visual Mode: discreet collapsible mini activity log (bottom-left, zero backdrop-blur) */}
+        {!compact && visualMode && (
+          <div className="absolute bottom-3 left-3 z-10 flex flex-col items-start gap-1.5">
+            {logPanelOpen && (
+              <div className="w-[268px] sm:w-[300px] overflow-hidden rounded-xl border border-white/15 bg-[#0c121c]/95 shadow-2xl">
+                <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5">
+                  <span className="text-[11px] font-semibold text-slate-200">Registro</span>
+                  <div className="flex items-center gap-1">
+                    {activityLog.length > 0 && onClearActivityLog && (
+                      <button
+                        type="button"
+                        onClick={onClearActivityLog}
+                        title="Limpar registro"
+                        aria-label="Limpar registro"
+                        className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLogPanelOpen(false)}
+                      title="Recolher registro"
+                      aria-label="Recolher registro"
+                      className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-40 space-y-1 overflow-y-auto p-2">
+                  {activityLog.length === 0 ? (
+                    <div className="px-1.5 py-2 text-[11px] text-slate-400">
+                      Sem atividades recentes.
+                    </div>
+                  ) : (
+                    activityLog.slice(-12).map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="flex items-start gap-2 rounded bg-[#141b29] px-2 py-1 text-[10px] text-slate-200"
+                      >
+                        <span
+                          className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${
+                            entry.status === 'running'
+                              ? 'bg-sky-400'
+                              : entry.status === 'done'
+                                ? 'bg-emerald-400'
+                                : entry.status === 'denied'
+                                  ? 'bg-amber-400'
+                                  : 'bg-red-400'
+                          }`}
+                        />
+                        <span className="min-w-0 flex-1 break-words leading-snug">
+                          {entry.label}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setLogPanelOpen((v) => !v)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0c121c]/95 px-2.5 text-[11px] font-medium text-slate-200 shadow-lg transition-colors hover:bg-[#162032]"
+            >
+              <ListChecks className="h-3.5 w-3.5 text-emerald-300" />
+              <span>Registro</span>
+              {activityLog.length > 0 && (
+                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-200">
+                  {activityLog.length}
+                </span>
+              )}
+              {logPanelOpen ? (
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              ) : (
+                <ChevronUp className="h-3 w-3 opacity-70" />
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Lightbox preview for clicked print/image */}
+        {lightboxItem && isSafeImageSrc(lightboxItem.src) && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+            onClick={() => setLightboxItem(null)}
+          >
+            <div
+              className="max-h-[90vh] max-w-[92vw] overflow-hidden rounded-xl border border-white/15 bg-[#0c121c] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-2.5">
+                <span className="truncate text-xs font-medium text-slate-100">
+                  {lightboxItem.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLightboxItem(null)}
+                  aria-label="Fechar imagem"
+                  className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex max-h-[80vh] items-center justify-center bg-[#06090f] p-3">
+                <img
+                  src={lightboxItem.src}
+                  alt={lightboxItem.title}
+                  className="max-h-[75vh] max-w-[85vw] rounded object-contain"
+                />
+              </div>
+            </div>
           </div>
         )}
 
@@ -2373,6 +3349,7 @@ export function House3DScene({
                   >
                     {preset.id === 'overview' && <Compass className="h-3 w-3" />}
                     {preset.id === 'cabin' && <Home className="h-3 w-3" />}
+                    {preset.id === 'studio' && <Monitor className="h-3 w-3" />}
                     {preset.id === 'cemetery' && <Crosshair className="h-3 w-3" />}
                     <span>{preset.label}</span>
                   </button>

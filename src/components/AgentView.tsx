@@ -13,12 +13,65 @@ import {
   VolumeX,
   Home,
   MessageSquare,
+  Bot,
+  Eye,
   PanelRight,
-  Maximize2,
+  ShieldCheck,
+  Trash2,
 } from 'lucide-react';
-import type { ApiHealthResult, ChatMessage, ProviderStatus, SystemStatus } from '../types';
-import { House3DScene } from './House3DScene';
-import type { NotebookRoomTarget, SophiaMode } from '../data/sophiaCharacter';
+import { AnimatePresence, motion } from 'motion/react';
+import type {
+  AgentActivityEntry,
+  AgentMediaItem,
+  AgentProfile,
+  ApiHealthResult,
+  CharacterEmotion,
+  ChatMessage,
+  ProviderStatus,
+  SophiaMode,
+  SystemStatus,
+} from '../types';
+import { House3DScene, type AgentEmotionCommand, type CalledAgentCommand } from './House3DScene';
+import { SpecialistAgentPanel } from './SpecialistAgentPanel';
+
+const SPECIALIST_MESSAGES_KEY = 'sophia_specialist_agent_messages';
+
+function detectPromptEmotion(text: string): CharacterEmotion | null {
+  const clean = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (/\b(comemor|celebr|parabens|viva|ebaa|show)\b/.test(clean)) return 'celebrate';
+  if (/\b(feliz|alegre|sorri|happy|otimo|adorei)\b/.test(clean)) return 'happy';
+  if (/\b(triste|sad|chatead|desanimad|pena|lamento)\b/.test(clean)) return 'sad';
+  if (/\b(raiva|brav|irritad|angry|furi)\b/.test(clean)) return 'angry';
+  if (/\b(neg|recus|nao pode|proibid|deny|disco[rn]d)\b/.test(clean)) return 'deny';
+  if (/\b(acena|tchau|oi |ola |wave|bom dia|boa noite|boa tarde)\b/.test(clean)) return 'wave';
+  if (/\b(olha.*cima|olha.*casa|olha.*ceu|telhado)\b/.test(clean)) return 'look_up';
+  return null;
+}
+
+function normalizeNameForMatch(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9_.\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function loadSpecialistMessages(): ChatMessage[] {
+  try {
+    const raw = localStorage.getItem(SPECIALIST_MESSAGES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(-40);
+  } catch {
+    return [];
+  }
+}
 
 interface AgentViewProps {
   conversationId: string;
@@ -57,14 +110,28 @@ export function AgentView({
   onMessagesChange,
   onWorkspaceMutated,
 }: AgentViewProps) {
-  const [viewMode, setViewMode] = useState<'house' | 'chat'>(() =>
+  const [viewMode, setViewMode] = useState<'house' | 'chat' | 'agent'>(() =>
     chatTriggerKey > 0 ? 'chat' : 'house'
   );
+  const [agentSubMode, setAgentSubMode] = useState<'visual' | 'chat'>('visual');
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const [showAgentPerms, setShowAgentPerms] = useState(false);
+  const agentMenuRef = useRef<HTMLDivElement>(null);
   const [input, setInput] = useState('');
+  const [agentInput, setAgentInput] = useState('');
+  const [agentMessages, setAgentMessages] = useState<ChatMessage[]>(() =>
+    loadSpecialistMessages()
+  );
   const [loading, setLoading] = useState(false);
   const [activityLabel, setActivityLabel] = useState<string>('pensando...');
   const [stepWarning, setStepWarning] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [specialistMedia, setSpecialistMedia] = useState<AgentMediaItem[]>([]);
+  const [specialistLog, setSpecialistLog] = useState<AgentActivityEntry[]>([]);
+  const [agentEmotion, setAgentEmotion] = useState<AgentEmotionCommand | null>(null);
+  const [calledAgent, setCalledAgent] = useState<CalledAgentCommand | null>(null);
+  const emotionTokenRef = useRef(0);
+  const callTokenRef = useRef(0);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const [listening, setListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
@@ -83,10 +150,6 @@ export function AgentView({
       return true;
     }
   });
-  const [dockChatOpen, setDockChatOpen] = useState<boolean>(false);
-  const [chatRoomTarget, setChatRoomTarget] = useState<NotebookRoomTarget | null>(null);
-  const dockInputRef = useRef<HTMLInputElement>(null);
-  const dockBottomRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<{
     stop: () => void;
     abort: () => void;
@@ -98,14 +161,24 @@ export function AgentView({
   const lastAppliedPrefillRef = useRef<number>(0);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(SPECIALIST_MESSAGES_KEY, JSON.stringify(agentMessages.slice(-40)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [agentMessages]);
+
+  useEffect(() => {
     if (prevChatTriggerRef.current !== chatTriggerKey) {
       prevChatTriggerRef.current = chatTriggerKey;
       prevConvIdRef.current = conversationId;
+      setAgentMenuOpen(false);
       setViewMode('chat');
       return;
     }
     if (prevConvIdRef.current !== conversationId) {
       prevConvIdRef.current = conversationId;
+      setAgentMenuOpen(false);
       setViewMode(messages.length > 0 ? 'chat' : 'house');
     }
   }, [chatTriggerKey, conversationId, messages.length]);
@@ -113,11 +186,32 @@ export function AgentView({
   useEffect(() => {
     if (prefillKey > 0 && prefillKey !== lastAppliedPrefillRef.current && prefillText) {
       lastAppliedPrefillRef.current = prefillKey;
+      setAgentMenuOpen(false);
       setViewMode('chat');
       setInput(prefillText);
       onPrefillConsumed?.();
     }
   }, [prefillKey, prefillText, onPrefillConsumed]);
+
+  useEffect(() => {
+    if (!agentMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (agentMenuRef.current && !agentMenuRef.current.contains(e.target as Node)) {
+        setAgentMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAgentMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [agentMenuOpen]);
 
   useEffect(() => {
     return () => {
@@ -198,7 +292,8 @@ export function AgentView({
       recognition.lang = 'pt-BR';
       recognition.continuous = true;
       recognition.interimResults = true;
-      baseInputRef.current = input.trim();
+      const inAgentMode = viewMode === 'agent';
+      baseInputRef.current = (inAgentMode ? agentInput : input).trim();
 
       recognition.onresult = (event) => {
         let finalText = '';
@@ -214,7 +309,11 @@ export function AgentView({
         const combined = [baseInputRef.current, finalText.trim(), interimText.trim()]
           .filter(Boolean)
           .join(' ');
-        setInput(combined);
+        if (inAgentMode) {
+          setAgentInput(combined);
+        } else {
+          setInput(combined);
+        }
       };
 
       recognition.onerror = (event) => {
@@ -245,17 +344,7 @@ export function AgentView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    if (dockChatOpen) {
-      dockBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [messages, loading, dockChatOpen]);
-
-  useEffect(() => {
-    if (viewMode === 'house' && dockChatOpen) {
-      const t = setTimeout(() => dockInputRef.current?.focus(), 60);
-      return () => clearTimeout(t);
-    }
-  }, [viewMode, dockChatOpen]);
+  }, [messages, loading]);
 
   const effectiveKey = primaryKey || vaultKeys[0] || null;
 
@@ -263,9 +352,106 @@ export function AgentView({
     Boolean(effectiveKey?.hasKey || effectiveKey?.provider === 'custom') ||
     providers.some((p) => p.configured);
 
-  async function sendPrompt() {
-    const text = input.trim();
+  const pushActivity = (
+    label: string,
+    status: AgentActivityEntry['status'] = 'running'
+  ) => {
+    const clean = label.trim();
+    if (!clean) return;
+    setSpecialistLog((prev) => {
+      const next = prev.map((item) =>
+        item.status === 'running' ? { ...item, status: 'done' as const } : item
+      );
+      next.push({
+        id: crypto.randomUUID(),
+        label: clean.slice(0, 140),
+        status,
+        timestamp: new Date().toISOString(),
+      });
+      return next.slice(-25);
+    });
+  };
+
+  const triggerEmotion = (
+    emotion: CharacterEmotion,
+    apiId?: string | null,
+    durationMs = 5200
+  ) => {
+    emotionTokenRef.current += 1;
+    setAgentEmotion({
+      apiId: apiId ?? null,
+      emotion,
+      durationMs,
+      token: emotionTokenRef.current,
+    });
+  };
+
+  const matchesLabel = (normalizedText: string, rawLabel: string): boolean => {
+    const label = normalizeNameForMatch(rawLabel);
+    if (!label) return false;
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`);
+    return re.test(normalizedText);
+  };
+
+  const detectAndSummonByName = (text: string): string | null => {
+    const norm = normalizeNameForMatch(text);
+    if (!norm) return null;
+
+    // Gather living agents strictly by their configured "Nome / Rótulo" (keyName)
+    const candidates: Array<{ id: string; keyName: string }> = [];
+
+    for (const api of apiHealthResults) {
+      if (api.status === 'online' && api.id !== primaryKey?.id && api.keyName?.trim()) {
+        candidates.push({ id: api.id, keyName: api.keyName.trim() });
+      }
+    }
+
+    const primaryHealth = primaryKey
+      ? apiHealthResults.find((r) => r.id === primaryKey.id)
+      : undefined;
+    const primaryOffline = Boolean(primaryKey && primaryHealth?.status === 'error');
+    const primaryLabel = primaryKey?.keyName?.trim() || '';
+    if (!primaryOffline && primaryLabel) {
+      candidates.push({ id: '__primary__', keyName: primaryLabel });
+    }
+
+    // Match longest label first so more specific names win over shorter prefixes
+    candidates.sort((a, b) => b.keyName.length - a.keyName.length);
+
+    for (const cand of candidates) {
+      if (matchesLabel(norm, cand.keyName)) {
+        callTokenRef.current += 1;
+        setCalledAgent({ query: cand.keyName, token: callTokenRef.current });
+        return cand.id;
+      }
+    }
+
+    return null;
+  };
+
+  const mergeMedia = (incoming?: AgentMediaItem[]) => {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    setSpecialistMedia((prev) => {
+      const seen = new Set(prev.map((m) => m.src));
+      const next = [...prev];
+      for (const item of incoming) {
+        if (!item?.src || seen.has(item.src)) continue;
+        seen.add(item.src);
+        next.unshift(item);
+      }
+      return next.slice(0, 24);
+    });
+  };
+
+  async function sendPrompt(overrideText?: string, profile: AgentProfile = 'general') {
+    const isSpecialist = profile === 'social_browser';
+    const rawText = typeof overrideText === 'string' ? overrideText : isSpecialist ? agentInput : input;
+    const text = rawText.trim();
     if (!text || loading) return;
+
+    const currentList = isSpecialist ? agentMessages : messages;
+    const updateList = isSpecialist ? setAgentMessages : onMessagesChange;
 
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
@@ -274,12 +460,23 @@ export function AgentView({
       timestamp: new Date().toISOString(),
     };
 
-    const nextMessages = [...messages, userMsg];
-    onMessagesChange(nextMessages);
-    setInput('');
+    const nextMessages = [...currentList, userMsg];
+    updateList(nextMessages);
+    if (isSpecialist) {
+      setAgentInput('');
+    } else {
+      setInput('');
+    }
     setLoading(true);
-    setActivityLabel('pensando...');
+    setActivityLabel(isSpecialist ? 'verificando navegador e arquivos...' : 'pensando...');
     setStepWarning(null);
+
+    const targetApiId = isSpecialist ? detectAndSummonByName(text) : null;
+    const promptEmotion = isSpecialist ? detectPromptEmotion(text) : null;
+    if (isSpecialist) {
+      pushActivity(`Solicitação: ${text.slice(0, 72)}`, 'running');
+      triggerEmotion(promptEmotion || 'thinking', targetApiId, promptEmotion ? 6500 : 12000);
+    }
 
     async function readAgentResponse(res: Response) {
       const contentType = res.headers.get('content-type') || '';
@@ -306,8 +503,10 @@ export function AgentView({
           const evt = JSON.parse(line);
           if (evt.type === 'status' && typeof evt.label === 'string') {
             setActivityLabel(evt.label);
+            if (isSpecialist) pushActivity(evt.label, 'running');
           } else if (evt.type === 'warning' && typeof evt.warning === 'string') {
             setStepWarning(evt.warning);
+            if (isSpecialist) pushActivity(evt.warning, 'denied');
           } else if (evt.type === 'result') {
             finalResult = evt.data;
           } else if (evt.type === 'error') {
@@ -340,11 +539,16 @@ export function AgentView({
           model: effectiveKey?.modelName,
           tokenSaver,
           maxSteps,
+          profile,
           stream: true,
         }),
       });
 
       const data = await readAgentResponse(res);
+
+      const incomingMedia = Array.isArray(data.media)
+        ? (data.media as AgentMediaItem[])
+        : undefined;
 
       const assistantMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -356,18 +560,51 @@ export function AgentView({
         timestamp: new Date().toISOString(),
         model: data.model,
         traces: data.traces || [],
+        media: incomingMedia,
         pendingApproval: data.pendingApproval,
         stepWarning: typeof data.stepWarning === 'string' ? data.stepWarning : undefined,
       };
 
-      onMessagesChange((prev) => [...prev, assistantMsg]);
+      updateList((prev) => [...prev, assistantMsg]);
+      if (isSpecialist) {
+        if (incomingMedia?.length) mergeMedia(incomingMedia);
+        if (data.status === 'awaiting_approval') {
+          pushActivity('Aguardando aprovação manual', 'denied');
+          triggerEmotion('thinking', targetApiId, 9000);
+        } else {
+          const tracesArr = Array.isArray(data.traces) ? data.traces : [];
+          const hasDenied = tracesArr.some((t: { status?: string }) => t.status === 'denied');
+          const hasError = tracesArr.some((t: { status?: string }) => t.status === 'error');
+          if (hasError) {
+            pushActivity('Concluído com alertas', 'error');
+            triggerEmotion('sad', targetApiId, 4800);
+          } else if (hasDenied) {
+            pushActivity('Ação bloqueada pela política', 'denied');
+            triggerEmotion('deny', targetApiId, 4800);
+          } else {
+            pushActivity(
+              tracesArr.length > 0 ? `Concluído (${tracesArr.length} ferramenta(s))` : 'Concluído',
+              'done'
+            );
+            triggerEmotion(
+              promptEmotion || (tracesArr.length > 0 ? 'celebrate' : 'happy'),
+              targetApiId,
+              5200
+            );
+          }
+        }
+      }
       if (assistantMsg.text && !assistantMsg.pendingApproval) {
         speakText(assistantMsg.text);
       }
       onWorkspaceMutated();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro desconhecido.';
-      onMessagesChange((prev) => [
+      if (isSpecialist) {
+        pushActivity(`Erro: ${msg.slice(0, 90)}`, 'error');
+        triggerEmotion('angry', targetApiId, 5200);
+      }
+      updateList((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
@@ -386,8 +623,10 @@ export function AgentView({
   async function handleApprovalDecision(
     messageId: string,
     actionId: string,
-    decision: 'approve' | 'deny'
+    decision: 'approve' | 'deny',
+    profile: AgentProfile = 'general'
   ) {
+    const updateList = profile === 'social_browser' ? setAgentMessages : onMessagesChange;
     setResolvingId(actionId);
     setActivityLabel(decision === 'approve' ? 'executando ação aprovada...' : 'recusando ação...');
     try {
@@ -439,7 +678,11 @@ export function AgentView({
         throw new Error('Resposta incompleta do servidor.');
       }
 
-      onMessagesChange((prev) =>
+      const incomingMedia = Array.isArray(data.media)
+        ? (data.media as AgentMediaItem[])
+        : undefined;
+
+      updateList((prev) =>
         prev.map((m) => {
           if (m.id !== messageId) return m;
           return {
@@ -449,16 +692,31 @@ export function AgentView({
                 ? 'Ação anterior processada. Nova confirmação necessária:'
                 : data.text || 'Operação finalizada.',
             traces: data.traces || m.traces,
+            media: incomingMedia && incomingMedia.length > 0 ? incomingMedia : m.media,
             pendingApproval: data.pendingApproval,
             stepWarning:
               typeof data.stepWarning === 'string' ? data.stepWarning : m.stepWarning,
           };
         })
       );
+      if (profile === 'social_browser') {
+        if (incomingMedia?.length) mergeMedia(incomingMedia);
+        if (decision === 'deny') {
+          pushActivity('Ação recusada por você', 'denied');
+          triggerEmotion('deny', null, 4500);
+        } else {
+          pushActivity('Ação aprovada executada', 'done');
+          triggerEmotion('happy', null, 4800);
+        }
+      }
       onWorkspaceMutated();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Erro ao confirmar operação.';
-      onMessagesChange((prev) => [
+      if (profile === 'social_browser') {
+        pushActivity(`Erro: ${msg.slice(0, 90)}`, 'error');
+        triggerEmotion('angry', null, 4800);
+      }
+      updateList((prev) => [
         ...prev,
         {
           id: crypto.randomUUID(),
@@ -490,11 +748,13 @@ export function AgentView({
     loading || resolvingId
       ? 'working'
       : viewMode === 'house'
-        ? dockChatOpen || listening
+        ? listening
           ? 'chatting'
           : 'idle'
-        : messages.length > 0 || listening
-          ? 'chatting'
+        : viewMode === 'chat'
+          ? messages.length > 0 || listening
+            ? 'chatting'
+            : 'idle'
           : 'idle';
 
   const toggleOfficeLive = () => {
@@ -509,19 +769,28 @@ export function AgentView({
     });
   };
 
+  const selectAgentSubMode = (subMode: 'visual' | 'chat') => {
+    setAgentSubMode(subMode);
+    setViewMode('agent');
+    setAgentMenuOpen(false);
+  };
+
   const renderViewSwitcher = (tone: 'dark' | 'auto') => (
     <div
       role="group"
       aria-label="Modo de visualização do Assistente IA"
       className={
         tone === 'dark'
-          ? 'inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/10 p-0.5'
-          : 'inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80'
+          ? 'relative inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/10 p-0.5'
+          : 'relative inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800/80'
       }
     >
       <button
         type="button"
-        onClick={() => setViewMode('house')}
+        onClick={() => {
+          setAgentMenuOpen(false);
+          setViewMode('house');
+        }}
         className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
           viewMode === 'house'
             ? tone === 'dark'
@@ -537,7 +806,10 @@ export function AgentView({
       </button>
       <button
         type="button"
-        onClick={() => setViewMode('chat')}
+        onClick={() => {
+          setAgentMenuOpen(false);
+          setViewMode('chat');
+        }}
         className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
           viewMode === 'chat'
             ? tone === 'dark'
@@ -551,27 +823,120 @@ export function AgentView({
         <MessageSquare className="h-3.5 w-3.5" />
         <span>Chat</span>
       </button>
+      <div ref={agentMenuRef} className="relative">
+        <button
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={agentMenuOpen}
+          onClick={() => setAgentMenuOpen((open) => !open)}
+          className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+            viewMode === 'agent'
+              ? tone === 'dark'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'bg-white text-blue-600 shadow-sm dark:bg-[#0F1520] dark:text-blue-400'
+              : tone === 'dark'
+                ? 'text-slate-300 hover:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+          }`}
+        >
+          <Bot className="h-3.5 w-3.5" />
+          <span>Agente</span>
+          <ChevronDown
+            className={`h-3 w-3 opacity-80 transition-transform duration-200 ${
+              agentMenuOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        <AnimatePresence>
+          {agentMenuOpen && (
+            <motion.div
+              role="menu"
+              aria-label="Escolher submodo do Agente"
+              initial={{ opacity: 0, y: -10, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.96 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className={
+                tone === 'dark'
+                  ? 'absolute left-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-xl border border-white/15 bg-[#141923] p-1.5 shadow-2xl'
+                  : 'absolute left-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700/80 dark:bg-[#141923]'
+              }
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => selectAgentSubMode('visual')}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  viewMode === 'agent' && agentSubMode === 'visual'
+                    ? tone === 'dark'
+                      ? 'bg-blue-600/20 text-blue-300'
+                      : 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                    : tone === 'dark'
+                      ? 'text-slate-200 hover:bg-white/10'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/10'
+                }`}
+              >
+                <span
+                  className={
+                    tone === 'dark'
+                      ? 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/10 text-sky-300'
+                      : 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-blue-600 dark:bg-white/10 dark:text-sky-300'
+                  }
+                >
+                  <Eye className="h-4 w-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-semibold leading-tight">Modo Visual</span>
+                </span>
+                {viewMode === 'agent' && agentSubMode === 'visual' && (
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => selectAgentSubMode('chat')}
+                className={`mt-0.5 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  viewMode === 'agent' && agentSubMode === 'chat'
+                    ? tone === 'dark'
+                      ? 'bg-blue-600/20 text-blue-300'
+                      : 'bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                    : tone === 'dark'
+                      ? 'text-slate-200 hover:bg-white/10'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/10'
+                }`}
+              >
+                <span
+                  className={
+                    tone === 'dark'
+                      ? 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/10 text-emerald-300'
+                      : 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-emerald-600 dark:bg-white/10 dark:text-emerald-300'
+                  }
+                >
+                  <MessageSquare className="h-4 w-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-semibold leading-tight">Modo Chat</span>
+                </span>
+                {viewMode === 'agent' && agentSubMode === 'chat' && (
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                )}
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
     </div>
   );
 
   if (viewMode === 'house') {
-    const roomLocationLabel =
-      chatRoomTarget === 'bedroom'
-        ? 'no quarto'
-        : chatRoomTarget === 'office'
-          ? 'na sala da diretoria'
-          : 'no escritório';
-
     return (
       <div className="flex h-full min-h-0 flex-col bg-[#11151d]">
         <div className="min-h-0 flex-1">
           <House3DScene
             onOpenChat={() => setViewMode('chat')}
-            onNotebookClick={(room) => {
-              setChatRoomTarget(room);
-              setDockChatOpen(true);
-            }}
-            chatRoomTarget={chatRoomTarget}
             sophiaMode={sophiaMode}
             sophiaStatusText={activityLabel}
             topBarLeft={renderViewSwitcher('dark')}
@@ -581,183 +946,134 @@ export function AgentView({
             primaryKey={primaryKey}
           />
         </div>
+      </div>
+    );
+  }
 
-        {dockChatOpen && (
-          <div className="flex h-[260px] shrink-0 flex-col border-t border-white/15 bg-[#0F1520] text-slate-100">
-            {/* Slim Dock Header */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#141923] px-4 py-1.5">
-              <div className="flex min-w-0 items-center gap-2 text-xs">
-                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                <span className="font-semibold text-white">soph_I.A</span>
-                <span className="text-slate-500">·</span>
-                <span className="truncate text-sky-300">
-                  {loading || resolvingId
-                    ? activityLabel
-                    : listening
-                      ? 'ouvindo...'
-                      : roomLocationLabel}
-                </span>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('chat')}
-                  title="Abrir chat em tela cheia"
-                  className="inline-flex h-6 items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap"
-                >
-                  <Maximize2 className="h-3 w-3" />
-                  <span>Expandir</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDockChatOpen(false);
-                    setChatRoomTarget(null);
-                  }}
-                  title="Fechar chat e deixar a soph_I.A voltar para a rotina"
-                  aria-label="Fechar chat"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
+  if (viewMode === 'agent') {
+    const isVisual = agentSubMode === 'visual';
+    const toggleSpeak = () => {
+      setSpeakReplies((prev) => {
+        const next = !prev;
+        try {
+          localStorage.setItem('sophia_speak_replies', String(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    };
+    const clearAgentMessages = () => {
+      setAgentMessages([]);
+      try {
+        localStorage.removeItem(SPECIALIST_MESSAGES_KEY);
+      } catch {
+        // ignore
+      }
+    };
 
-            {!anyApiReady && (
-              <div className="shrink-0 border-b border-amber-900/50 bg-amber-950/40 px-4 py-1.5 text-[11px] text-amber-200">
-                Configure sua chave na aba Chaves de API no menu lateral para conversar.
-              </div>
-            )}
-
-            {/* Compact Scrollable Messages */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2.5 space-y-2.5">
-              {messages.length === 0 ? (
-                <div className="py-3 text-center text-xs text-slate-400">
-                  A soph_I.A apareceu {roomLocationLabel}. Digite ou fale abaixo para conversar.
-                </div>
-              ) : (
-                messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`flex flex-col ${
-                      msg.role === 'user' ? 'items-end' : 'items-start'
-                    }`}
-                  >
-                    <div
-                      className={`max-w-[85%] rounded-lg border px-3 py-1.5 text-xs leading-relaxed ${
-                        msg.role === 'user'
-                          ? 'border-blue-500/40 bg-blue-600 text-white'
-                          : msg.error
-                            ? 'border-red-900/60 bg-red-950/40 text-red-200'
-                            : 'border-white/10 bg-[#182030] text-slate-100'
-                      }`}
-                    >
-                      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
-
-                      {msg.pendingApproval && (
-                        <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/10 pt-2">
-                          <span className="text-[11px] text-amber-300">
-                            {msg.pendingApproval.summary}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={resolvingId === msg.pendingApproval.id}
-                            onClick={() =>
-                              handleApprovalDecision(
-                                msg.id,
-                                msg.pendingApproval!.id,
-                                'approve'
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-                          >
-                            <Check className="h-3 w-3" />
-                            Aprovar
-                          </button>
-                          <button
-                            type="button"
-                            disabled={resolvingId === msg.pendingApproval.id}
-                            onClick={() =>
-                              handleApprovalDecision(
-                                msg.id,
-                                msg.pendingApproval!.id,
-                                'deny'
-                              )
-                            }
-                            className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50"
-                          >
-                            <X className="h-3 w-3" />
-                            Recusar
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
-
-              {(loading || resolvingId) && (
-                <div className="flex items-center gap-2 pl-1 text-[11px] text-sky-300">
-                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                  <span>{activityLabel}</span>
-                </div>
-              )}
-              <div ref={dockBottomRef} />
-            </div>
-
-            {/* Dock Composer */}
-            <div className="shrink-0 border-t border-white/10 bg-[#141923] px-4 py-2">
-              {voiceError && (
-                <div className="mb-1 text-[11px] text-red-400">{voiceError}</div>
-              )}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (listening) {
-                    try {
-                      recognitionRef.current?.stop();
-                    } catch {
-                      // ignore
-                    }
-                    setListening(false);
-                  }
-                  sendPrompt();
-                }}
-                className="flex items-center gap-2"
-              >
-                <input
-                  ref={dockInputRef}
-                  type="text"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder="Converse com a soph_I.A..."
-                  className="h-9 flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 text-xs text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={toggleMicrophone}
-                  title={listening ? 'Parar microfone' : 'Falar pelo microfone'}
-                  aria-label={listening ? 'Parar microfone' : 'Usar microfone'}
-                  className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors shrink-0 ${
-                    listening
-                      ? 'border-red-500 bg-red-500 text-white hover:bg-red-600'
-                      : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  {listening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading || !input.trim()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  Enviar
-                </button>
-              </form>
-            </div>
+    if (isVisual) {
+      return (
+        <div className="flex h-full min-h-0 flex-col bg-[#11151d]">
+          <div className="min-h-0 flex-1">
+            <House3DScene
+              onOpenChat={() => selectAgentSubMode('chat')}
+              sophiaMode={sophiaMode}
+              sophiaStatusText={activityLabel}
+              topBarLeft={renderViewSwitcher('dark')}
+              apiHealthResults={apiHealthResults}
+              apiHealthTesting={apiHealthTesting}
+              onRetestApis={onRetestApis}
+              primaryKey={primaryKey}
+              visualMode
+              agentEmotion={agentEmotion}
+              calledAgent={calledAgent}
+              agentMedia={specialistMedia}
+              onClearMedia={() => setSpecialistMedia([])}
+              activityLog={specialistLog}
+              onClearActivityLog={() => setSpecialistLog([])}
+            />
           </div>
-        )}
+          <SpecialistAgentPanel
+            variant="dock"
+            messages={agentMessages}
+            input={agentInput}
+            onInputChange={setAgentInput}
+            loading={loading}
+            activityLabel={activityLabel}
+            stepWarning={stepWarning}
+            resolvingId={resolvingId}
+            anyApiReady={anyApiReady}
+            listening={listening}
+            voiceError={voiceError}
+            speakReplies={speakReplies}
+            onToggleSpeak={toggleSpeak}
+            onToggleMic={toggleMicrophone}
+            onSend={(override) => sendPrompt(override, 'social_browser')}
+            onApproval={(msgId, actionId, decision) =>
+              handleApprovalDecision(msgId, actionId, decision, 'social_browser')
+            }
+            onClearMessages={clearAgentMessages}
+            onExpandToChat={() => selectAgentSubMode('chat')}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex h-full flex-col bg-slate-50 dark:bg-[#0B0F17]">
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-5 dark:border-slate-800 dark:bg-[#0F1520]">
+          {renderViewSwitcher('auto')}
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowAgentPerms((p) => !p)}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                showAgentPerms
+                  ? 'border-blue-500/40 bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Permissões</span>
+            </button>
+            {agentMessages.length > 0 && (
+              <button
+                type="button"
+                onClick={clearAgentMessages}
+                title="Limpar conversa do agente"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Limpar</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <SpecialistAgentPanel
+          variant="full"
+          messages={agentMessages}
+          input={agentInput}
+          onInputChange={setAgentInput}
+          loading={loading}
+          activityLabel={activityLabel}
+          stepWarning={stepWarning}
+          resolvingId={resolvingId}
+          anyApiReady={anyApiReady}
+          listening={listening}
+          voiceError={voiceError}
+          speakReplies={speakReplies}
+          onToggleSpeak={toggleSpeak}
+          onToggleMic={toggleMicrophone}
+          onSend={(override) => sendPrompt(override, 'social_browser')}
+          onApproval={(msgId, actionId, decision) =>
+            handleApprovalDecision(msgId, actionId, decision, 'social_browser')
+          }
+          onClearMessages={clearAgentMessages}
+          showPermissions={showAgentPerms}
+        />
       </div>
     );
   }

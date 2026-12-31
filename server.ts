@@ -1024,14 +1024,16 @@ app.delete('/api/audit', (_req: Request, res: Response) => {
 
 // Multi-provider Agent APIs
 app.post('/api/agent/chat', async (req: Request, res: Response) => {
-  const { history, model, apiKeyId, tokenSaver, stream, maxSteps } = req.body as {
+  const { history, model, apiKeyId, tokenSaver, stream, maxSteps, profile } = req.body as {
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
     model?: string;
     apiKeyId?: string;
     tokenSaver?: boolean;
     stream?: boolean;
     maxSteps?: number;
+    profile?: string;
   };
+  const safeProfile = profile === 'social_browser' ? 'social_browser' : 'general';
   if (!Array.isArray(history) || history.length === 0) {
     res.status(400).json({ error: 'Histórico de mensagens inválido.' });
     return;
@@ -1055,7 +1057,8 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
         tokenSaver !== false,
         (label) => writeLine({ type: 'status', label }),
         maxSteps,
-        (warning) => writeLine({ type: 'warning', warning })
+        (warning) => writeLine({ type: 'warning', warning }),
+        safeProfile
       );
       writeLine({ type: 'result', data: output });
     } catch (err: unknown) {
@@ -1064,7 +1067,7 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
         source: 'agent',
         title: 'Erro no Assistente IA',
         message,
-        target: model || apiKeyId || 'chat',
+        target: model || apiKeyId || safeProfile,
         detail: err instanceof Error ? err.stack : undefined,
       });
       writeLine({ type: 'error', error: message });
@@ -1081,7 +1084,9 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       apiKeyId,
       tokenSaver !== false,
       undefined,
-      maxSteps
+      maxSteps,
+      undefined,
+      safeProfile
     );
     res.json(output);
   } catch (err: unknown) {
@@ -1090,7 +1095,7 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       source: 'agent',
       title: 'Erro no Assistente IA',
       message,
-      target: model || apiKeyId || 'chat',
+      target: model || apiKeyId || safeProfile,
       detail: err instanceof Error ? err.stack : undefined,
     });
     res.status(500).json({ error: message });
@@ -1148,6 +1153,57 @@ app.post('/api/agent/approve', async (req: Request, res: Response) => {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Erro ao processar aprovação.';
     res.status(500).json({ error: message });
+  }
+});
+
+const SAFE_MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const MAX_AGENT_MEDIA_BYTES = 15 * 1024 * 1024;
+
+// Serves verified local raster images referenced by the specialist agent inside allowed roots only
+app.get('/api/agent/media', (req: Request, res: Response) => {
+  try {
+    const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+    if (!rawPath) {
+      res.status(400).json({ error: 'Parâmetro path é obrigatório.' });
+      return;
+    }
+    const ext = path.extname(rawPath).toLowerCase();
+    const mime = SAFE_MEDIA_MIME_BY_EXT[ext];
+    if (!mime) {
+      res.status(400).json({ error: 'Tipo de imagem não permitido. Use PNG, JPG, WEBP ou GIF.' });
+      return;
+    }
+    const policy = loadPolicy();
+    const check = resolveTargetPath(rawPath, policy);
+    if (!check.ok) {
+      res.status(403).json({ error: check.reason || 'Acesso à imagem negado pela política.' });
+      return;
+    }
+    if (!fs.existsSync(check.resolvedPath)) {
+      res.status(404).json({ error: 'Imagem não encontrada.' });
+      return;
+    }
+    const stat = fs.statSync(check.resolvedPath);
+    if (!stat.isFile()) {
+      res.status(400).json({ error: 'O caminho informado não é um arquivo de imagem válido.' });
+      return;
+    }
+    if (stat.size > MAX_AGENT_MEDIA_BYTES) {
+      res.status(413).json({ error: 'Imagem excede o limite máximo de 15 MB.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.sendFile(check.resolvedPath);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao carregar imagem.' });
   }
 });
 

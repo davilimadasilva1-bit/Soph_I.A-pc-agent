@@ -1,5 +1,5 @@
 import { Type, type FunctionDeclaration, type Schema } from '@google/genai';
-import type { CapabilityKey, McpServerConfig, RiskLevel } from '../src/types.ts';
+import type { AgentProfile, CapabilityKey, McpServerConfig, RiskLevel } from '../src/types.ts';
 import { loadMcpServers, loadPolicy, loadTrashItems } from './storage.ts';
 import { getCapabilityDecision } from './policy.ts';
 import { recordErrorLog } from './errorLog.ts';
@@ -53,6 +53,32 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   web_extract_links: { capabilityKey: 'runMcpTool', riskLevel: 'low', serverId: 'sophia-web-browser' },
   web_download_file: { capabilityKey: 'createOrEditFile', riskLevel: 'medium', serverId: 'sophia-web-browser' },
 };
+
+const SOCIAL_BROWSER_BUILTIN_TOOLS = new Set<string>([
+  'list_directory',
+  'find_files',
+  'search_in_files',
+  'read_file',
+  'write_file',
+  'edit_file_replace',
+  'delete_file',
+  'list_trash',
+  'restore_trash_item',
+  'web_fetch_snapshot',
+  'web_extract_links',
+  'web_download_file',
+  'desktop_open_target',
+]);
+
+const BROWSER_EXT_TOOL_PATTERN =
+  /(browser|playwright|puppeteer|chrome|chromium|navigate|click|type|fill|upload|file_chooser|screenshot|snapshot|tab|page|scroll|press|hover|select_option|evaluate|cookie|storage|wait_for)/i;
+
+export function isToolAllowedForProfile(name: string, profile: AgentProfile): boolean {
+  if (profile !== 'social_browser') return true;
+  if (SOCIAL_BROWSER_BUILTIN_TOOLS.has(name)) return true;
+  if (name.startsWith('ext_') && BROWSER_EXT_TOOL_PATTERN.test(name)) return true;
+  return false;
+}
 
 const ALL_DECLARATIONS: FunctionDeclaration[] = [
   {
@@ -420,7 +446,7 @@ function getExternalDeclarations(servers: McpServerConfig[]): FunctionDeclaratio
   return decls;
 }
 
-export function getActiveGeminiDeclarations(): FunctionDeclaration[] {
+export function getActiveGeminiDeclarations(profile: AgentProfile = 'general'): FunctionDeclaration[] {
   const servers = loadMcpServers();
   const policy = loadPolicy();
   if (getCapabilityDecision('runMcpTool', policy) === 'deny') {
@@ -428,12 +454,26 @@ export function getActiveGeminiDeclarations(): FunctionDeclaration[] {
   }
   const enabledIds = new Set(servers.filter((s) => s.enabled).map((s) => s.id));
   const builtinDecls = ALL_DECLARATIONS.filter((decl) => {
-    const meta = decl.name ? TOOL_METADATA[decl.name] : undefined;
-    if (!meta || !enabledIds.has(meta.serverId)) return false;
+    const toolName = decl.name || '';
+    if (!isToolAllowedForProfile(toolName, profile)) return false;
+    const meta = toolName ? TOOL_METADATA[toolName] : undefined;
+    if (!meta) return false;
+    if (profile === 'social_browser') {
+      // Allow browser URL launcher even if generic CLI capability is restricted
+      if (toolName === 'desktop_open_target') {
+        return getCapabilityDecision('runMcpTool', policy) !== 'deny';
+      }
+    } else if (!enabledIds.has(meta.serverId)) {
+      return false;
+    }
     return getCapabilityDecision(meta.capabilityKey, policy) !== 'deny';
   });
 
-  return [...builtinDecls, ...getExternalDeclarations(servers)];
+  const externalDecls = getExternalDeclarations(servers).filter((decl) =>
+    isToolAllowedForProfile(decl.name || '', profile)
+  );
+
+  return [...builtinDecls, ...externalDecls];
 }
 
 function toJsonSchema(schema: unknown): Record<string, unknown> {
@@ -461,8 +501,8 @@ function toJsonSchema(schema: unknown): Record<string, unknown> {
   return out;
 }
 
-export function getActiveOpenAiTools() {
-  return getActiveGeminiDeclarations().map((decl) => ({
+export function getActiveOpenAiTools(profile: AgentProfile = 'general') {
+  return getActiveGeminiDeclarations(profile).map((decl) => ({
     type: 'function' as const,
     function: {
       name: decl.name || '',
@@ -472,8 +512,8 @@ export function getActiveOpenAiTools() {
   }));
 }
 
-export function getActiveAnthropicTools() {
-  return getActiveGeminiDeclarations().map((decl) => ({
+export function getActiveAnthropicTools(profile: AgentProfile = 'general') {
+  return getActiveGeminiDeclarations(profile).map((decl) => ({
     name: decl.name || '',
     description: decl.description || '',
     input_schema: toJsonSchema(decl.parameters),

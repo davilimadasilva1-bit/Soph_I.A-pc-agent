@@ -26,6 +26,7 @@ import { TrashView } from './components/TrashView';
 import { ErrorLogsView } from './components/ErrorLogsView';
 import { DownloadsPopover } from './components/DownloadsPopover';
 import { UpdateModal } from './components/UpdateModal';
+import { preloadCharacterModels } from './components/characterGlb';
 
 type TabId =
   | 'agent'
@@ -219,6 +220,7 @@ export default function App() {
 
   useEffect(() => {
     loadStatus();
+    preloadCharacterModels();
   }, [loadStatus]);
 
   useEffect(() => {
